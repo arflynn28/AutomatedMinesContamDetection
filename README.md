@@ -1,1 +1,1 @@
-# AutomatedMinesContamDetection
+# Automated Mines Contam Detection
