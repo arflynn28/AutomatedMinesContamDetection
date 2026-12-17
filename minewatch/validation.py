@@ -217,15 +217,33 @@ def _repeat_candidates(labels, today, labeller):
     return sorted(found)
 
 
+def restrict_snapshot(snapshot, site_ids):
+    """Drop snapshot ids absent from site_ids (a rebuilt registry). Returns (snapshot, n_dropped)."""
+    keep = set(site_ids)
+    dropped = 0
+    strata = {}
+    for flag_type, per_type in snapshot.get("strata", {}).items():
+        strata[flag_type] = {}
+        for stratum, ids in per_type.items():
+            kept = [i for i in ids if i in keep]
+            dropped += len(ids) - len(kept)
+            strata[flag_type][stratum] = kept
+    return dict(snapshot, strata=strata), dropped
+
+
 def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
-               labeller=None, today=None):
-    """Draw (site_id, flag_type) pairs for one batch; size counts pairs. See spec 7.4 and 7.12."""
+               labeller=None, today=None, valid_sites=None):
+    """Draw (site_id, flag_type) pairs for one batch; size counts pairs. See spec 7.4 and 7.12.
+
+    Repeats are drawn only when labeller is given. valid_sites, when given, limits
+    repeat and review candidates to sites still present in the registry.
+    """
     today = today or date.today()
     lookup = _stratum_lookup(snapshot)
     if mode == "review":
         if not reviewer:
             raise ValueError("review mode needs a reviewer")
-        return _draw_review(lookup, labels, size, rng, reviewer)
+        return _draw_review(lookup, labels, size, rng, reviewer, valid_sites)
     if mode != "normal":
         raise ValueError(f"unknown mode: {mode}")
 
@@ -243,8 +261,10 @@ def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
     taken = set()
 
     # Repeats.
-    n_repeat = int(size * config.REPEAT_SHARE + 1e-9)
-    cands = _repeat_candidates(labels, today, labeller)
+    n_repeat = int(size * config.REPEAT_SHARE + 1e-9) if labeller else 0
+    cands = _repeat_candidates(labels, today, labeller) if n_repeat else []
+    if valid_sites is not None:
+        cands = [c for c in cands if c[0] in valid_sites]
     if n_repeat and cands:
         for i in rng.permutation(len(cands))[:n_repeat]:
             site_id, flag_type = cands[int(i)]
@@ -271,7 +291,9 @@ def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
             if not pools[(t, s)]:
                 continue
             if s == "agency" and (drawn_agency[t] + 1) * 3 > drawn_total[t] + 1:
-                continue
+                others = any(pools[(t, o)] for o in STRATA if o != "agency")
+                if others:
+                    continue
             pointer[t] = (idx + 1) % len(STRATA)
             drawn_total[t] += 1
             if s == "agency":
@@ -293,7 +315,7 @@ def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
     return _drawn_frame(rows)
 
 
-def _draw_review(lookup, labels, size, rng, reviewer):
+def _draw_review(lookup, labels, size, rng, reviewer, valid_sites=None):
     if labels.empty:
         return _empty_drawn()
     img = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)]
@@ -301,6 +323,8 @@ def _draw_review(lookup, labels, size, rng, reviewer):
                    img.loc[img["labeller"] == reviewer, "flag_type"]))
     other = img[(img["labeller"] != reviewer) & (img["labeller"] != "")]
     pairs = sorted(set(zip(other["site_id"], other["flag_type"])) - mine)
+    if valid_sites is not None:
+        pairs = [p for p in pairs if p[0] in valid_sites]
     chosen = [pairs[int(i)] for i in rng.permutation(len(pairs))[:size]]
     return _drawn_frame([(s, t, lookup.get((s, t), "unknown"), False) for s, t in chosen])
 

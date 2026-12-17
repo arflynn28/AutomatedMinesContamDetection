@@ -93,11 +93,16 @@ def _run(args, root):
         sizes = {s: len(ids) for s, ids in snapshot["strata"].get(t, {}).items()}
         print(f"Pool {t}: " + ", ".join(f"{s} {n}" for s, n in sizes.items()))
 
+    valid = set(sites_meta["site_id"])
+    snapshot, skipped = validation.restrict_snapshot(snapshot, valid)
+    if skipped:
+        print(f"Skipped {skipped} snapshot entries whose site_id is not in the current registry. "
+              "Consider --resnapshot.")
     rng = np.random.default_rng(args.seed)
     mode = "review" if args.review_for else "normal"
     drawn = validation.draw_batch(snapshot, labels, args.size, rng, mode=mode,
                                   reviewer=args.review_for, labeller=args.labeller,
-                                  today=date.today())
+                                  today=date.today(), valid_sites=valid)
     if drawn.empty:
         print("Nothing could be drawn: every pool is empty or already labelled.")
         return 1, {}

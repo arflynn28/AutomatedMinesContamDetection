@@ -267,10 +267,13 @@ def test_agency_capped_one_third():
     iw = out[out["flag_type"] == "iron_water"]
     assert len(iw) == 30
     assert (iw["stratum"] == "agency").sum() <= 10
-    # agency only: the cap stops the draw rather than breaking it
+    # agency only: the cap does not apply when no other pool is left
     only = _snap(iron_water={"agency": _ids("g", 50)})
     out = validation.draw_batch(only, validation.empty_labels(), 30, np.random.default_rng(2), today=TODAY)
-    assert len(out) <= 1
+    assert len(out) == 30 and (out["stratum"] == "agency").all()
+    few = _snap(iron_water={"agency": _ids("g", 4)})
+    out = validation.draw_batch(few, validation.empty_labels(), 30, np.random.default_rng(2), today=TODAY)
+    assert len(out) == 4
 
 
 def test_already_labelled_not_redrawn():
@@ -288,6 +291,8 @@ def test_repeat_share_and_age():
     young = _lab([(i, "vegetation_loss", "negative", {"date_checked": "2026-12-10"}) for i in ids[20:]])
     lab = pd.concat([old, young], ignore_index=True)
     out = validation.draw_batch(snap, lab, 30, np.random.default_rng(4), today=TODAY)
+    assert not out["repeat"].any() and len(out) == 30      # no labeller: no repeats
+    out = validation.draw_batch(snap, lab, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     rep = out[out["repeat"]]
     assert len(rep) == 3 and len(out) == 30
     assert set(rep["site_id"]) <= set(ids[:20])
@@ -295,11 +300,11 @@ def test_repeat_share_and_age():
     out = validation.draw_batch(snap, lab, 30, np.random.default_rng(4), labeller="ZZ", today=TODAY)
     assert not out["repeat"].any()
     # only young labels: no repeats, all slots still drawn
-    out = validation.draw_batch(snap, young, 30, np.random.default_rng(4), today=TODAY)
+    out = validation.draw_batch(snap, young, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     assert not out["repeat"].any() and len(out) == 30
     # a pair already repeated is not repeated again
     twice = pd.concat([old, old.assign(date_checked="2026-11-20")], ignore_index=True)
-    out = validation.draw_batch(snap, twice, 30, np.random.default_rng(4), today=TODAY)
+    out = validation.draw_batch(snap, twice, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     assert not out["repeat"].any()
 
 
@@ -316,6 +321,25 @@ def test_review_mode_excludes_own_labels():
     assert not out["repeat"].any()
     with pytest.raises(ValueError):
         validation.draw_batch(snap, lab, 10, np.random.default_rng(5), mode="review")
+
+
+def test_snapshot_ids_missing_from_registry():
+    snap = _snap(vegetation_loss={"random": ["w1", "gone1", "lw", "gone2"]})
+    snap2, n = validation.restrict_snapshot(snap, {"w1", "lw", "s1", "w2"})
+    assert n == 2 and snap2["strata"]["vegetation_loss"]["random"] == ["w1", "lw"]
+    assert len(snap["strata"]["vegetation_loss"]["random"]) == 4
+    lab = _lab([("gone3", "vegetation_loss", "positive", {"date_checked": "2026-01-01"}),
+                ("w2", "vegetation_loss", "positive", {"date_checked": "2026-01-01"})])
+    out = validation.draw_batch(snap2, lab, 10, np.random.default_rng(1), labeller="AF",
+                                today=TODAY, valid_sites={"w1", "lw", "s1", "w2"})
+    assert set(out["site_id"]) <= {"w1", "lw", "w2"} and "gone3" not in set(out["site_id"])
+    lab2 = _lab([("gone3", "iron_water", "positive", {"labeller": "BB"}),
+                 ("w1", "iron_water", "positive", {"labeller": "BB"})])
+    rev = validation.draw_batch(snap2, lab2, 10, np.random.default_rng(1), mode="review",
+                                reviewer="AF", valid_sites={"w1"})
+    assert list(rev["site_id"]) == ["w1"]
+    t = validation.batch_table(out, _meta_xy(), {(r.site_id, r.flag_type): ("a", "b") for r in out.itertuples()})
+    assert set(t["site_id"]) <= {"w1", "lw", "w2"}
 
 
 def _meta_xy():
