@@ -4,35 +4,20 @@ Kept apart from validation.py, which holds the split, strata, batches and label 
 All functions are pure pandas and numpy.
 """
 
-import json
 import math
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from . import config
 from .validation import (DEFINITE_LABELS, REAL_LABELS, STRATA, check_site_ids, equirect_m,
-                         resolve_labels, usable_labels)
+                         load_records, resolve_labels, usable_labels)
 
 INSUFFICIENT = "insufficient data"
 WEIGHT_STRATA = ("flagged", "random")
 PREDICTIONS = (("any", "pred_any"), ("persistent", "pred_persistent"))
 SCORED_COLUMNS = ("site_id", "flag_type", "final", "batch", "period_start", "period_end",
                   "stratum", "snapshot_id", "group", "weighted")
-
-
-def load_records(batches_dir):
-    """Batch record dicts from batch_<NNN>.json, oldest batch first."""
-    batches_dir = Path(batches_dir)
-    if not batches_dir.exists():
-        return []
-    found = []
-    for p in batches_dir.glob("batch_*.json"):
-        tail = p.stem[len("batch_"):]
-        if tail.isdigit():
-            found.append((int(tail), p))
-    return [json.loads(p.read_text()) for _, p in sorted(found)]
 
 
 def _empty_scored():

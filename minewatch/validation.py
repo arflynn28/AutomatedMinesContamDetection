@@ -60,6 +60,23 @@ def assign_split(sites):
     })
 
 
+def split_summary(split, eligible_ids):
+    """Text lines: blocks per group with shares (sites in the gap left out), and eligible
+    sites as a share of all sites."""
+    inner = split[split["group"] != "gap"].drop_duplicates("block")
+    counts = {g: int((inner["group"] == g).sum()) for g in GROUPS}
+    total = sum(counts.values())
+
+    def pct(n, d):
+        return f"{100.0 * n / d:.1f}%" if d else "0.0%"
+
+    n_sites = int(split["site_id"].nunique())
+    n_elig = len(set(split["site_id"]) & set(eligible_ids))
+    return ["Blocks per group (gap sites left out): "
+            + ", ".join(f"{g} {counts[g]} ({pct(counts[g], total)})" for g in GROUPS),
+            f"Eligible sites: {n_elig} of {n_sites} ({pct(n_elig, n_sites)})"]
+
+
 STRATA = ("flagged", "agency", "random")
 AML_TYPES = ("aml_feature", "aml_problem_area")
 
@@ -234,7 +251,7 @@ def _repeat_candidates(labels, today, labeller):
         return []
     img = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)]
     if labeller:
-        img = img[img["labeller"] == labeller]
+        img = img[img["labeller"].map(_initials) == _initials(labeller)]
     found = set()
     for (site_id, flag_type, _), grp in img.groupby(["site_id", "flag_type", "labeller"]):
         if grp["batch"].nunique() >= 2:      # already repeated in a later batch
@@ -353,6 +370,32 @@ def equirect_m(lon0, lat0, lon1, lat1):
     return np.hypot(dx, dy)
 
 
+def load_records(batches_dir):
+    """Batch record dicts from batch_<NNN>.json, oldest batch first."""
+    batches_dir = Path(batches_dir)
+    if not batches_dir.exists():
+        return []
+    found = []
+    for p in batches_dir.glob("batch_*.json"):
+        tail = p.stem[len("batch_"):]
+        if tail.isdigit():
+            found.append((int(tail), p))
+    return [json.loads(p.read_text()) for _, p in sorted(found)]
+
+
+def drawn_pairs(records):
+    """(site_id, flag_type) pairs drawn as non-repeat pairs in any batch record.
+
+    Normal draws skip them, so a batch drawn but not yet imported is not drawn again.
+    """
+    out = set()
+    for rec in records:
+        for p in rec.get("pairs", []):
+            if not p.get("repeat", False):
+                out.add((p["site_id"], p["flag_type"]))
+    return out
+
+
 def restrict_snapshot(snapshot, site_ids):
     """Drop snapshot ids absent from site_ids (a rebuilt registry). Returns (snapshot, n_dropped)."""
     keep = set(site_ids)
@@ -367,17 +410,23 @@ def restrict_snapshot(snapshot, site_ids):
     return dict(snapshot, strata=strata), dropped
 
 
+def _initials(value):
+    return (value or "").strip().upper()
+
+
 def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
-               labeller=None, today=None, valid_sites=None):
+               labeller=None, today=None, valid_sites=None, drawn_before=None):
     """Draw (site_id, flag_type) pairs for one batch; size counts pairs. See spec 7.4 and 7.12.
 
     Repeats are drawn only when labeller is given. valid_sites, when given, limits
-    repeat and review candidates to sites still present in the registry.
+    repeat and review candidates to sites still present in the registry. drawn_before
+    (see drawn_pairs) holds pairs of earlier batches, imported or not; normal mode does
+    not draw them as new pairs. Initials are compared without case or surrounding spaces.
     """
     today = today or date.today()
     lookup = _stratum_lookup(snapshot)
     if mode == "review":
-        if not reviewer:
+        if not _initials(reviewer):
             raise ValueError("review mode needs a reviewer")
         return _draw_review(lookup, labels, size, rng, reviewer, valid_sites)
     if mode == "adjudicate":
@@ -410,12 +459,13 @@ def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
             taken.add((site_id, flag_type))
 
     # New draws.
+    before = set(drawn_before or ())
     pools = {}
     for t in order:
         labelled = set(labels.loc[labels["flag_type"] == t, "site_id"]) if not labels.empty else set()
         for s in STRATA:
             ids = [i for i in strata.get(t, {}).get(s, [])
-                   if i not in labelled and (i, t) not in taken]
+                   if i not in labelled and (i, t) not in taken and (i, t) not in before]
             ids = sorted(ids)
             pools[(t, s)] = [ids[int(k)] for k in rng.permutation(len(ids))]
     drawn_total = {t: 0 for t in order}
@@ -457,9 +507,10 @@ def _draw_review(lookup, labels, size, rng, reviewer, valid_sites=None):
     if labels.empty:
         return _empty_drawn()
     img = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)]
-    mine = set(zip(img.loc[img["labeller"] == reviewer, "site_id"],
-                   img.loc[img["labeller"] == reviewer, "flag_type"]))
-    other = img[(img["labeller"] != reviewer) & (img["labeller"] != "")]
+    names = img["labeller"].map(_initials)
+    reviewer = _initials(reviewer)
+    mine = set(zip(img.loc[names == reviewer, "site_id"], img.loc[names == reviewer, "flag_type"]))
+    other = img[(names != reviewer) & (names != "")]
     pairs = sorted(set(zip(other["site_id"], other["flag_type"])) - mine)
     if valid_sites is not None:
         pairs = [p for p in pairs if p[0] in valid_sites]

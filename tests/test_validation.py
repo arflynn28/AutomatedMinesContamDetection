@@ -377,6 +377,77 @@ def test_review_mode_excludes_own_labels():
         validation.draw_batch(snap, lab, 10, np.random.default_rng(5), mode="review")
 
 
+def _as_record(drawn, batch):
+    return {"batch": batch, "pairs": [{"site_id": r.site_id, "flag_type": r.flag_type,
+                                       "stratum": r.stratum, "repeat": bool(r.repeat)}
+                                      for r in drawn.itertuples()]}
+
+
+def test_second_draw_before_import_skips_drawn_pairs(tmp_path):
+    snap = _snap(vegetation_loss={"random": _ids("v", 40)}, iron_water={"flagged": _ids("i", 10)})
+    lab = validation.empty_labels()
+    first = validation.draw_batch(snap, lab, 30, np.random.default_rng(1), today=TODAY)
+    bdir = tmp_path / "batches"
+    bdir.mkdir()
+    (bdir / "batch_001.json").write_text(json.dumps(_as_record(first, "001")))
+    records = validation.load_records(bdir)
+    from minewatch import scoring as sc
+    assert sc.load_records(bdir) == records
+    before = validation.drawn_pairs(records)
+    assert before == set(zip(first["site_id"], first["flag_type"]))
+    second = validation.draw_batch(snap, lab, 30, np.random.default_rng(1), today=TODAY,
+                                   drawn_before=before)
+    assert len(second) == 20
+    assert not set(zip(second["site_id"], second["flag_type"])) & before
+
+
+def test_drawn_pairs_skips_repeats():
+    recs = [{"pairs": [{"site_id": "a", "flag_type": "iron_water", "repeat": False},
+                       {"site_id": "b", "flag_type": "iron_water", "repeat": True}]},
+            {"pairs": [{"site_id": "c", "flag_type": "vegetation_loss"}]}, {}]
+    assert validation.drawn_pairs(recs) == {("a", "iron_water"), ("c", "vegetation_loss")}
+    assert validation.drawn_pairs([]) == set()
+
+
+def test_initials_compared_case_insensitively():
+    lab = _lab([("a", "iron_water", "positive", {"labeller": "AF"}),
+                ("a", "iron_water", "positive", {"labeller": "BB"}),
+                ("b", "iron_water", "negative", {"labeller": "BB"})])
+    snap = _snap(iron_water={"random": ["a", "b"]})
+    out = validation.draw_batch(snap, lab, 10, np.random.default_rng(5), mode="review", reviewer=" af ")
+    assert list(out["site_id"]) == ["b"]
+    old = _lab([(i, "vegetation_loss", "positive", {"date_checked": "2026-11-01"})
+                for i in _ids("s", 20)])
+    snap = _snap(vegetation_loss={"random": _ids("n", 100)})
+    out = validation.draw_batch(snap, old, 30, np.random.default_rng(4), labeller="af", today=TODAY)
+    assert out["repeat"].sum() == 3
+
+
+def test_label_batch_normalises_initials(capsys):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_batch
+    a = label_batch.build_parser().parse_args(["--labeller", " af ", "--review-for", "bb"])
+    label_batch._check_args(a)
+    assert (a.labeller, a.review_for) == ("AF", "BB")
+    a = label_batch.build_parser().parse_args(["--labeller", "  "])
+    label_batch._check_args(a)
+    assert a.labeller is None
+    assert label_batch._mode_messages("normal", None) == ["No --labeller given: no repeats drawn."]
+    assert label_batch._mode_messages("normal", "AF") == []
+    assert label_batch._mode_messages("review", None) == []
+
+
+def test_split_summary_lines():
+    split = pd.DataFrame({"site_id": ["a", "b", "c", "d", "e", "f"],
+                          "block": ["1_1", "1_1", "2_2", "3_3", "4_4", "4_4"],
+                          "group": ["train", "gap", "train", "tune", "gap", "gap"]})
+    lines = validation.split_summary(split, {"a", "d", "x"})
+    assert lines == ["Blocks per group (gap sites left out): train 2 (66.7%), tune 1 (33.3%), test 0 (0.0%)",
+                     "Eligible sites: 2 of 6 (33.3%)"]
+    empty = validation.split_summary(split.iloc[0:0], set())
+    assert empty[-1] == "Eligible sites: 0 of 0 (0.0%)"
+
+
 def test_snapshot_ids_missing_from_registry():
     snap = _snap(vegetation_loss={"random": ["w1", "gone1", "lw", "gone2"]})
     snap2, n = validation.restrict_snapshot(snap, {"w1", "lw", "s1", "w2"})
@@ -511,7 +582,12 @@ def test_fresh_root_creates_snapshot(tmp_path, capsys):
     h = _hist(400, tuple(sites["site_id"])).assign(
         ndvi_mean=0.5, valid_frac=1.0, iron_ratio_mean=1.0, iron_px_frac=0.0)
     h.to_parquet(obs / "s2_obs_2022.parquet")
+    capsys.readouterr()
     assert label_batch.main(["--root", str(tmp_path), "--size", "6", "--seed", "3"]) == 0
+    printed = capsys.readouterr().out
+    assert "Blocks per group" in printed and "Eligible sites:" in printed
+    assert "No --labeller given: no repeats drawn." in printed
+    assert printed.index("Wrote ") < printed.index("Pool vegetation_loss")
     lab = tmp_path / "data" / "labels"
     assert (lab / "strata.json").exists() and (lab / "split.csv").exists()
     assert (lab / "batches" / "batch_001.gpkg").exists()
@@ -521,6 +597,9 @@ def test_fresh_root_creates_snapshot(tmp_path, capsys):
     assert label_batch.main(["--root", str(tmp_path), "--size", "6", "--seed", "4"]) == 0
     assert (lab / "strata.json").read_text() == first
     assert (lab / "batches" / "batch_002.gpkg").exists()
+    rec2 = json.loads((lab / "batches" / "batch_002.json").read_text())
+    pairs1 = {(p["site_id"], p["flag_type"]) for p in rec["pairs"]}
+    assert not pairs1 & {(p["site_id"], p["flag_type"]) for p in rec2["pairs"]}
 
 
 # ---- Task 5: label import ----

@@ -9,7 +9,8 @@ Also writes data/labels/split.csv and, when absent, data/labels/strata.json.
 Usage:
   python label_batch.py                       # next batch of LABEL_BATCH_SIZE pairs
   python label_batch.py --size 20 --seed 7
-  python label_batch.py --labeller AF         # repeats come from this labeller only
+  python label_batch.py --labeller AF         # repeats come from this labeller only;
+                                              # without it no repeats are drawn
   python label_batch.py --review-for AF       # pairs labelled by others, not yet by AF
   python label_batch.py --adjudicate          # pairs whose labels conflict
   python label_batch.py --resnapshot          # freeze new strata (starts a new sample)
@@ -35,7 +36,8 @@ def build_parser():
     ap.add_argument("--seed", type=int, default=int(time.time()),
                     help="random seed (default: current time)")
     ap.add_argument("--labeller", default=None,
-                    help="initials; repeats are drawn from this labeller's earlier labels")
+                    help="initials; repeats are drawn from this labeller's earlier labels, "
+                         "and without this option no repeats are drawn")
     ap.add_argument("--review-for", default=None, metavar="INITIALS",
                     help="draw pairs labelled by others and not yet by these initials")
     ap.add_argument("--adjudicate", action="store_true",
@@ -46,8 +48,20 @@ def build_parser():
 
 
 def _check_args(args):
+    """Normalise initials (spaces stripped, upper case; blank means absent) and reject
+    incompatible options."""
+    for name in ("labeller", "review_for"):
+        value = (getattr(args, name) or "").strip().upper()
+        setattr(args, name, value or None)
     if args.adjudicate and args.review_for:
         build_parser().error("--adjudicate and --review-for cannot be combined")
+
+
+def _mode_messages(mode, labeller):
+    """Notes printed before drawing."""
+    if mode == "normal" and not labeller:
+        return ["No --labeller given: no repeats drawn."]
+    return []
 
 
 def _latest_periods(labels):
@@ -87,35 +101,40 @@ def _run(args, root):
     shares = split["group"].value_counts()
     print("Sites per group: " + ", ".join(f"{g} {int(shares.get(g, 0))}"
                                           for g in (*validation.GROUPS, "gap")))
+    pairs = validation.eligible_pairs(validation.applicable_types(sites_meta), split, hist)
+    for line in validation.split_summary(split, set(pairs["site_id"])):
+        print(line)
 
     flags = validation.recompute_flags(hist, sites_meta)
     strata_path = label_dir / "strata.json"
     if strata_path.exists() and not args.resnapshot:
         snapshot = json.loads(strata_path.read_text())
     else:
-        pairs = validation.eligible_pairs(validation.applicable_types(sites_meta), split, hist)
         snapshot = validation.build_snapshot(pairs, flags, sites_meta)
         strata_path.write_text(json.dumps(snapshot, indent=2) + "\n")
         print(f"Wrote {strata_path} (snapshot {snapshot['snapshot_id']})")
-    for t in config.FLAG_TYPES:
-        sizes = {s: len(ids) for s, ids in snapshot["strata"].get(t, {}).items()}
-        print(f"Pool {t}: " + ", ".join(f"{s} {n}" for s, n in sizes.items()))
 
     valid = set(sites_meta["site_id"])
     snapshot, skipped = validation.restrict_snapshot(snapshot, valid)
     if skipped:
         print(f"Skipped {skipped} snapshot entries whose site_id is not in the current registry. "
               "Consider --resnapshot.")
+    for t in config.FLAG_TYPES:
+        sizes = {s: len(ids) for s, ids in snapshot["strata"].get(t, {}).items()}
+        print(f"Pool {t}: " + ", ".join(f"{s} {n}" for s, n in sizes.items()))
     rng = np.random.default_rng(args.seed)
     mode = "adjudicate" if args.adjudicate else "review" if args.review_for else "normal"
     if mode == "adjudicate" and validation.conflicts(labels).empty:
         print("No conflicting labels found. Nothing to adjudicate.")
         return 1, {}
+    for line in _mode_messages(mode, args.labeller):
+        print(line)
+    before = validation.drawn_pairs(validation.load_records(label_dir / "batches"))
     drawn = validation.draw_batch(snapshot, labels, args.size, rng, mode=mode,
                                   reviewer=args.review_for, labeller=args.labeller,
-                                  today=date.today(), valid_sites=valid)
+                                  today=date.today(), valid_sites=valid, drawn_before=before)
     if drawn.empty:
-        print("Nothing could be drawn: every pool is empty or already labelled.")
+        print("Nothing could be drawn: every pool is empty, already labelled or drawn in an earlier batch.")
         return 1, {}
 
     old = _latest_periods(labels)

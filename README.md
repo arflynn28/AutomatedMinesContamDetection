@@ -44,12 +44,12 @@ Labels come from aerial imagery checked in QGIS, the design is in `docs/superpow
 
 ### scripts/label_batch.py
 
-Draws one blind labelling batch and writes `batch_<NNN>.gpkg` for QGIS and `batch_<NNN>.json` with the strata, groups, periods and seed, which stays on the server. Options:
+Draws one blind labelling batch and writes `batch_<NNN>.gpkg` for QGIS and `batch_<NNN>.json` with the strata, groups, periods and seed, which stays on the server. Pairs drawn into an earlier batch are not drawn again, even before that batch is imported. Initials are read without case, so `af` and `AF` are the same labeller. Options:
 
 1. `--root`: data root. The default is set by `MINEWATCH_ROOT`, and when that is absent, `~/minewatch`.
 2. `--size`: number of site and flag type pairs in the batch. The default is 30.
 3. `--seed`: random seed. The default is the current time.
-4. `--labeller`: initials of the labeller. Repeat pairs are drawn from this labeller's earlier labels.
+4. `--labeller`: initials of the labeller. Repeat pairs are drawn from this labeller's earlier labels, and repeats need this option: without it no repeats are drawn.
 5. `--review-for`: initials of a labeller. Pairs labelled by others and not yet labelled by these initials are drawn.
 6. `--adjudicate`: draws pairs whose labels conflict, with a positive label against a negative one.
 7. `--resnapshot`: rebuilds `data/labels/strata.json` and starts a new sample.
@@ -73,7 +73,7 @@ Scores the Sentinel-2 flags against the labels and writes a score file and a tex
 
 1. On the server, draw a batch with `python scripts/label_batch.py`.
 2. In PowerShell on the Windows laptop, copy the batch to the laptop with `scp <user>@<server>:~/minewatch/data/labels/batches/batch_001.gpkg .`, replacing `<user>` and `<server>` with the login and host of the server.
-3. Label the batch in QGIS and save the edits to the label columns only.
+3. Label the batch in QGIS and save the edits to the label columns only. Before copying the file back, remove the layer from the project or close QGIS: until then QGIS keeps the edits in a `-wal` file beside the GeoPackage, and a copy of the `.gpkg` alone can miss them.
 4. In PowerShell, copy the returned file back to the server with `scp .\batch_001.gpkg <user>@<server>:~/minewatch/data/labels/batches/batch_001.gpkg`.
 5. On the server, import the returned batch with `python scripts/label_import.py ~/minewatch/data/labels/batches/batch_001.gpkg`.
 6. On the server, score the labels with `python scripts/score_labels.py`.
