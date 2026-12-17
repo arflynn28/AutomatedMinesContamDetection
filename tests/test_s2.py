@@ -87,3 +87,20 @@ def test_run_with_no_scenes(monkeypatch, tmp_path):
     assert gets == [base + "/start", base]
     assert posts == []
     assert not any(u.endswith("/fail") for u in gets + posts)
+
+
+def test_site_metadata_columns():
+    gpd = pytest.importorskip("geopandas")
+    shapely_geometry = pytest.importorskip("shapely.geometry")
+    sites = gpd.GeoDataFrame(
+        {"site_id": ["a", "b"], "source": ["aml_points"] * 2, "name": ["A", "B"],
+         "site_type": ["aml_feature"] * 2, "status": ["abandoned"] * 2,
+         "feature_type": ["Structure", "Refuse Pile"], "problem": ["x", "y"],
+         "flow_gpm": [0.0, 5.0]},
+        geometry=[shapely_geometry.Point(-80.0, 39.0), shapely_geometry.Point(-80.1, 39.1)],
+        crs="EPSG:4326")
+    meta = s2.site_metadata(sites)
+    assert list(meta.columns) == ["site_id", "source", "name", "site_type", "status",
+                                  "feature_type", "problem", "flow_gpm",
+                                  "near_water", "lon", "lat"]
+    assert len(meta) == 2

@@ -30,6 +30,20 @@ def seasonal_baselines(obs, hist):
              .agg(ndvi_base="median", n_base="count").reset_index())
 
 
+def iron_category(feature_type, flow_gpm, near_water):
+    """Iron flag category per site: iron_water, iron_bare_surface or iron_other.
+
+    Inputs are Series on the same index; the result carries that index.
+    """
+    ftype = feature_type.astype(str)
+    flow = pd.to_numeric(flow_gpm, errors="coerce").fillna(0)
+    near = near_water.fillna(False).astype(bool)
+    category = np.select(
+        [ftype.isin(config.WATER_TYPES) | (flow > 0), ftype.isin(config.SURFACE_TYPES), near],
+        ["iron_water", "iron_bare_surface", "iron_water"], default="iron_other")
+    return pd.Series(category, index=feature_type.index)
+
+
 def build_flags(new_obs, hist, sites_meta):
     cols = ["site_id", "name", "site_type", "feature_type", "problem", "flow_gpm",
             "near_water", "lon", "lat", "date", "flag", "value", "baseline"]
@@ -52,12 +66,7 @@ def build_flags(new_obs, hist, sites_meta):
                 (iron["n_valid"] >= config.MIN_VALID_PX_IRON) &
                 (iron["iron_ratio_mean"] > iron["ref_q"]) &
                 (iron["iron_px_frac"] >= config.FLAG_IRON_FRAC)].copy()
-    ftype = iron["feature_type"].astype(str)
-    flow = pd.to_numeric(iron["flow_gpm"], errors="coerce").fillna(0)
-    near = iron["near_water"].fillna(False).astype(bool)
-    iron["flag"] = np.select(
-        [ftype.isin(config.WATER_TYPES) | (flow > 0), ftype.isin(config.SURFACE_TYPES), near],
-        ["iron_water", "iron_bare_surface", "iron_water"], default="iron_other")
+    iron["flag"] = iron_category(iron["feature_type"], iron["flow_gpm"], iron["near_water"])
     iron["value"] = iron["iron_ratio_mean"].round(3)
     iron["baseline"] = iron["ref_q"].round(3)
 
