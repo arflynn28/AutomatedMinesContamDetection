@@ -298,14 +298,21 @@ def check_site_ids(resolved, records, sites_meta):
             continue
         lon0, lat0 = stored[(site_id, flag_type)]
         lon1, lat1 = float(now["lon"][site_id]), float(now["lat"][site_id])
-        dx = (lon1 - lon0) * math.cos(math.radians((lat0 + lat1) / 2)) * 111320.0
-        dy = (lat1 - lat0) * 110540.0
-        if math.hypot(dx, dy) > SITE_MOVE_M:
+        if equirect_m(lon0, lat0, lon1, lat1) > SITE_MOVE_M:
             problems.append((site_id, flag_type, "moved"))
     return pd.DataFrame(problems, columns=["site_id", "flag_type", "problem"]).astype(object)
 
 
 SITE_MOVE_M = 50.0
+
+
+def equirect_m(lon0, lat0, lon1, lat1):
+    """Distance in metres by an equirectangular approximation; accepts scalars or numpy arrays."""
+    import numpy as np
+
+    dx = (np.asarray(lon1) - lon0) * np.cos(np.radians((np.asarray(lat1) + lat0) / 2)) * 111320.0
+    dy = (np.asarray(lat1) - lat0) * 110540.0
+    return np.hypot(dx, dy)
 
 
 def restrict_snapshot(snapshot, site_ids):

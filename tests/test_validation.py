@@ -812,3 +812,381 @@ def test_repeat_needs_two_distinct_batches():
     one = _lab([("a", "vegetation_loss", "positive", {"date_checked": "2026-11-01"})] * 2)
     out = validation.draw_batch(snap, one, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     assert list(out[out["repeat"]]["site_id"]) == ["a"]   # two rows, one batch: still eligible
+
+
+# ---- Task 7: scoring ----
+
+from minewatch import scoring
+
+PRED_COLS = ["site_id", "flag_type", "final", "period_start", "period_end", "stratum",
+             "group", "weighted", "pred_any", "pred_persistent"]
+
+
+def _pairs(rows):
+    """rows: (site_id, flag_type, final, stratum, group, weighted, pred_any[, pred_persistent])."""
+    out = []
+    for r in rows:
+        out.append({"site_id": r[0], "flag_type": r[1], "final": r[2], "period_start": "",
+                    "period_end": "", "stratum": r[3], "group": r[4], "weighted": r[5],
+                    "pred_any": r[6], "pred_persistent": r[7] if len(r) > 7 else r[6]})
+    return pd.DataFrame(out, columns=PRED_COLS)
+
+
+def _split(mapping):
+    return pd.DataFrame({"site_id": list(mapping), "group": list(mapping.values())})
+
+
+def test_wilson_known_values():
+    lo, hi = scoring.wilson(35, 50)
+    assert (round(lo, 3), round(hi, 3)) == (0.562, 0.809)
+    assert scoring.wilson(0, 0) == (None, None)
+    lo, hi = scoring.wilson(0, 10)
+    assert lo == 0.0 and 0 < hi < 0.35
+
+
+def _recall_case():
+    """Two strata in tune: flagged N=100, random N=900 (50 more flagged ids lie in train).
+
+    Labelled tune pairs: flagged f000-f003, all predicted, f000-f002 positive, f003 negative,
+    so n_f = 4 and w_f = 100 / 4 = 25. Random r000-r002, none predicted, r000 positive,
+    r001-r002 negative, so n_r = 3 and w_r = 900 / 3 = 300.
+    Weighted recall = 25*3 / (25*3 + 300*1) = 75 / 375 = 0.2.
+    Precision (unweighted) = 3 / 4 = 0.75; weighted precision = 75 / 100 = 0.75.
+    """
+    flagged = _ids("f", 100)
+    random_ids = _ids("r", 900)
+    extra = _ids("x", 50)
+    snap = _snap(iron_water={"flagged": flagged + extra, "random": random_ids})
+    split = _split({**{i: "tune" for i in flagged + random_ids}, **{i: "train" for i in extra}})
+    pairs = _pairs([
+        ("f000", "iron_water", "positive", "flagged", "tune", True, True),
+        ("f001", "iron_water", "positive", "flagged", "tune", True, True),
+        ("f002", "iron_water", "positive", "flagged", "tune", True, True),
+        ("f003", "iron_water", "negative", "flagged", "tune", True, True),
+        ("r000", "iron_water", "positive", "random", "tune", True, False),
+        ("r001", "iron_water", "negative", "random", "tune", True, False),
+        ("r002", "iron_water", "negative", "random", "tune", True, False),
+    ])
+    return pairs, snap, split
+
+
+def test_weighted_recall_hand_computed():
+    pairs, snap, split = _recall_case()
+    out = scoring.score_type(pairs, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    a = out["any"]
+    assert out["n_pos"] == 4 and out["n_neg"] == 3 and a["n_pred"] == 4
+    assert a["recall_weighted"]["value"] == pytest.approx(0.2)
+    assert a["precision"]["value"] == pytest.approx(0.75)
+    assert a["precision_weighted"]["value"] == pytest.approx(0.75)
+    lo, hi = a["recall_weighted"]["lo"], a["recall_weighted"]["hi"]
+    assert lo is not None and lo <= 0.2 <= hi
+    again = scoring.score_type(pairs, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    assert again["any"]["recall_weighted"] == a["recall_weighted"]
+    assert out["populations"] == {"flagged": 100, "random": 900}
+    # train has no labelled pairs: nothing to score
+    train = scoring.score_type(pairs, snap, "iron_water", "train", np.random.default_rng(0), split)
+    assert train["any"]["recall_weighted"]["value"] is None
+
+
+def test_precision_from_flagged_only():
+    """Precision uses predicted pairs only: k = predicted and positive, n = predicted.
+
+    Unpredicted pairs (r000 positive, r001 negative) do not move it; a predicted random
+    pair (r002 negative) does: 3 / 5 = 0.6.
+    """
+    pairs, snap, split = _recall_case()
+    base = scoring.score_type(pairs, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    more = pd.concat([pairs, _pairs([("r010", "iron_water", "negative", "random", "tune", True, False),
+                                     ("r011", "iron_water", "positive", "random", "tune", True, False)])],
+                     ignore_index=True)
+    same = scoring.score_type(more, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    assert same["any"]["precision"]["value"] == base["any"]["precision"]["value"] == pytest.approx(0.75)
+    pairs.loc[pairs["site_id"] == "r002", "pred_any"] = True
+    out = scoring.score_type(pairs, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    p = out["any"]["precision"]
+    assert p["value"] == pytest.approx(0.6) and (p["k"], p["n"]) == (3, 5)
+    assert (p["lo"], p["hi"]) == pytest.approx(scoring.wilson(3, 5))
+    # persistent prediction is scored separately
+    assert out["persistent"]["n_pred"] == 4
+
+
+def test_zero_population_reports_insufficient():
+    pairs, snap, split = _recall_case()
+    # population 0: no snapshot id in tune
+    empty = _snap()
+    out = scoring.score_type(pairs, empty, "iron_water", "tune", np.random.default_rng(0), split)
+    r = out["any"]["recall_weighted"]
+    assert r["value"] is None and r["lo"] is None and r["note"] == "insufficient data"
+    assert out["any"]["precision"]["value"] == pytest.approx(0.75)   # needs no weights
+    # random stratum populated but 0 labelled pairs in it
+    flagged_only = pairs[pairs["stratum"] == "flagged"]
+    out = scoring.score_type(flagged_only, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    assert out["any"]["recall_weighted"]["value"] is None
+    assert out["any"]["recall_weighted"]["note"] == "insufficient data"
+    # nothing predicted: precision has a zero denominator
+    none_pred = pairs.assign(pred_any=False, pred_persistent=False)
+    out = scoring.score_type(none_pred, snap, "iron_water", "tune", np.random.default_rng(0), split)
+    assert out["any"]["precision"]["value"] is None
+    assert out["any"]["precision"]["note"] == "insufficient data"
+    assert out["any"]["recall_weighted"]["value"] == 0.0
+
+
+def test_agency_recall_iron_water_only():
+    """Agency positives a0-a2, two predicted: 2 / 3 with a Wilson interval."""
+    pairs = _pairs([("a0", "iron_water", "positive", "agency", "tune", True, True),
+                    ("a1", "iron_water", "positive", "agency", "tune", True, True),
+                    ("a2", "iron_water", "positive", "agency", "tune", True, False),
+                    ("a3", "iron_water", "negative", "agency", "tune", True, True)])
+    out = scoring.score_type(pairs, _snap(), "iron_water", "tune", np.random.default_rng(0), _split({}))
+    r = out["any"]["recall_agency"]
+    assert r["value"] == pytest.approx(2 / 3) and (r["k"], r["n"]) == (2, 3)
+    other = scoring.score_type(pairs.assign(flag_type="vegetation_loss"), _snap(), "vegetation_loss",
+                               "tune", np.random.default_rng(0), _split({}))
+    assert "recall_agency" not in other["any"]
+
+
+def test_prediction_uses_period():
+    pairs = pd.DataFrame({
+        "site_id": ["a", "b", "c", "d"], "flag_type": ["iron_water"] * 3 + ["vegetation_loss"],
+        "final": ["positive"] * 4,
+        "period_start": ["2025-01-01", "2025-01-01", "", "2025-01-01"],
+        "period_end": ["2026-01-01", "2026-01-01", "", "2026-01-01"]})
+    flags = _flags([("a", "2024-06-01", "iron_water"),        # before the period
+                    ("a", "2026-01-01", "iron_water"),        # end is exclusive
+                    ("b", "2025-03-01", "iron_water"),
+                    ("b", "2025-03-01", "iron_water"),        # same date twice: one date
+                    ("b", "2025-08-01", "iron_water"),
+                    ("c", "2019-01-01", "iron_water"),        # no period: any date
+                    ("d", "2025-03-01", "iron_water")])       # other flag type
+    out = scoring.predict(pairs, flags).set_index("site_id")
+    assert list(out["pred_any"]) == [False, True, True, False]
+    assert list(out["pred_persistent"]) == [False, True, False, False]
+    empty = scoring.predict(pairs, _flags([]))
+    assert not empty["pred_any"].any() and empty["pred_any"].dtype == bool
+
+
+def test_persistence():
+    """iron_water: a has 3 dates (only 01-01 has another within 30 days),
+    b has 01-01 and 01-31 (exactly 30 days counts): 2 of 5 = 0.4."""
+    flags = _flags([("a", "2025-01-01", "iron_water"), ("a", "2025-01-20", "iron_water"),
+                    ("a", "2025-03-01", "iron_water"), ("a", "2025-03-01", "iron_water"),
+                    ("b", "2025-01-01", "iron_water"), ("b", "2025-01-31", "iron_water"),
+                    ("c", "2025-01-10", "vegetation_loss")])
+    out = scoring.persistence(flags)
+    assert out["iron_water"] == pytest.approx(0.4)
+    assert out["vegetation_loss"] == 0.0
+    assert out["iron_other"] is None and set(out) == set(config.FLAG_TYPES)
+    assert all(v is None for v in scoring.persistence(_flags([])).values())
+
+
+def test_kappa_hand_computed():
+    """AF against BB on 10 iron_water pairs (latest AF label used for p0):
+    pos/pos 4, neg/neg 3, pos/neg 1, neg/pos 1, unclear/unclear 1.
+    po = 8/10; AF and BB both have pos 5, neg 4, unclear 1, so pe = .25 + .16 + .01 = .42;
+    kappa = (.8 - .42) / (1 - .42) = .38 / .58.
+    CC (third alphabetically) on p1 is ignored. Repeats: (p0, AF) neg then pos disagrees,
+    (p1, BB) pos and pos agrees: 1 of 2.
+    """
+    pattern = [("positive", "positive")] * 4 + [("negative", "negative")] * 3 + [
+        ("positive", "negative"), ("negative", "positive"), ("unclear", "unclear")]
+    rows = [("p0", "iron_water", "negative", {"labeller": "AF", "batch": "001"})]
+    for i, (a, b) in enumerate(pattern):
+        rows.append((f"p{i}", "iron_water", a, {"labeller": "AF", "batch": "002"}))
+        rows.append((f"p{i}", "iron_water", b, {"labeller": "BB", "batch": "001"}))
+    rows.append(("p1", "iron_water", "positive", {"labeller": "BB", "batch": "003"}))
+    rows.append(("p1", "iron_water", "negative", {"labeller": "CC", "batch": "004"}))
+    rows.append(("p1", "iron_water", "negative", {"labeller": "AF", "batch": "005",
+                                                   "source": "adjudicated"}))
+    rows.append(("p9", "iron_water", "", {"labeller": "ZZ"}))
+    out = scoring.agreement(_lab(rows))
+    w = out["iron_water"]
+    assert w["kappa"] == pytest.approx(0.38 / 0.58) and w["kappa_n"] == 10
+    assert w["repeat_agreement"] == pytest.approx(0.5) and w["repeat_n"] == 2
+    v = out["vegetation_loss"]
+    assert v == {"repeat_agreement": None, "repeat_n": 0, "kappa": None, "kappa_n": 0}
+    # one shared pair is too few; identical constant labels give pe == 1
+    one = scoring.agreement(_lab([("a", "iron_water", "positive", {"labeller": "AF"}),
+                                  ("a", "iron_water", "positive", {"labeller": "BB"})]))
+    assert one["iron_water"]["kappa"] is None and one["iron_water"]["kappa_n"] == 1
+    same = scoring.agreement(_lab([(s, "iron_water", "positive", {"labeller": n})
+                                   for s in ("a", "b") for n in ("AF", "BB")]))
+    assert same["iron_water"]["kappa"] is None and same["iron_water"]["kappa_n"] == 2
+
+
+def _record(batch, pairs, snapshot_id="S1"):
+    return {"batch": batch, "snapshot_id": snapshot_id, "pairs": [
+        {"site_id": s, "flag_type": t, "stratum": st, "group": "x",
+         "period_start": "2025-01-01", "period_end": "2026-01-01", "lon": -79.0, "lat": 40.0}
+        for s, t, st in pairs]}
+
+
+def test_scored_pairs_exclusions():
+    lab = _lab([("a", "iron_water", "positive"), ("b", "iron_water", "unclear"),
+                ("c", "iron_water", "positive"), ("c", "iron_water", "negative", {"labeller": "BB"}),
+                ("m", "iron_water", "negative"), ("g", "iron_water", "negative"),
+                ("n", "iron_water", "negative", {"batch": "002"}),
+                ("o", "iron_water", "positive", {"batch": "003"})])
+    resolved = validation.resolve_labels(lab)
+    recs = [_record("001", [("a", "iron_water", "flagged"), ("m", "iron_water", "random"),
+                            ("g", "iron_water", "random")]),
+            _record("002", [("n", "iron_water", "random")], snapshot_id="OLD")]
+    sites = _sites_ll([("a", -79.0, 40.0), ("m", -79.0, 41.0), ("n", -79.0, 40.0),
+                       ("o", -79.0, 40.0)])
+    split = _split({"a": "train", "m": "train", "n": "tune", "o": "tune"})
+    pairs, excluded = scoring.scored_pairs(resolved, recs, _snap(), split, sites)
+    assert excluded == {"conflict": 1, "unclear": 1, "site_id": 2, "not_in_split": 0}
+    got = pairs.set_index("site_id")
+    assert list(got.index) == ["a", "n", "o"]
+    assert got.loc["a", "stratum"] == "flagged" and got.loc["a", "weighted"]
+    assert got.loc["a", "group"] == "train" and got.loc["a", "snapshot_id"] == "S1"
+    assert not got.loc["n", "weighted"]                    # older snapshot: precision only
+    assert got.loc["o", "stratum"] == "" and not got.loc["o", "weighted"]
+    # without registry metadata, a site absent from the split is dropped and counted
+    pairs, excluded = scoring.scored_pairs(resolved, recs, _snap(), split)
+    assert excluded["not_in_split"] == 1 and excluded["site_id"] == 0   # g
+    empty, excluded = scoring.scored_pairs(validation.resolve_labels(validation.empty_labels()),
+                                           [], None, split)
+    assert empty.empty and list(empty.columns)[:3] == ["site_id", "flag_type", "final"]
+
+
+def test_missing_record_precision_only():
+    """Pairs from a batch without a record count for precision (2 of 2) but carry no weight."""
+    lab = _lab([("a", "iron_water", "positive", {"batch": "009"}),
+                ("b", "iron_water", "positive", {"batch": "009"})])
+    resolved = validation.resolve_labels(lab)
+    pairs, _ = scoring.scored_pairs(resolved, [], _snap(iron_water={"random": ["a", "b"]}),
+                                    _split({"a": "tune", "b": "tune"}))
+    pairs = scoring.predict(pairs, _flags([("a", "2025-02-01", "iron_water"),
+                                           ("b", "2025-02-01", "iron_water")]))
+    out = scoring.score_type(pairs, _snap(iron_water={"random": ["a", "b"]}), "iron_water", "tune",
+                             np.random.default_rng(0), _split({"a": "tune", "b": "tune"}))
+    assert out["any"]["precision"]["value"] == 1.0 and out["any"]["precision"]["n"] == 2
+    assert out["n_weighted"] == 0
+    assert out["any"]["recall_weighted"]["value"] is None
+
+
+def test_empty_type_reported():
+    """No flags and no labels for iron_other: every value None with the note, counts zero."""
+    out = scoring.score_all(_lab([("a", "iron_water", "positive")]), [_record("001", [
+        ("a", "iron_water", "flagged")])], _snap(iron_water={"flagged": ["a"]}),
+        _split({"a": "tune"}), _sites_ll([("a", -79.0, 40.0)]),
+        _flags([("a", "2025-02-01", "iron_water")]), groups=("train", "tune"), seed=0)
+    other = out["results"]["tune"]["iron_other"]
+    assert other["n_pos"] == 0 and other["n_neg"] == 0
+    for key in ("precision", "precision_weighted", "recall_weighted"):
+        assert other["any"][key]["value"] is None
+        assert other["any"][key]["note"] == "insufficient data"
+    assert out["persistence"]["iron_other"] is None
+    assert set(out["results"]) == {"train", "tune"}
+    assert out["progress"]["iron_water"]["positive"] == 1
+    assert out["progress"]["iron_other"] == {"positive": 0, "negative": 0, "unclear": 0,
+                                             "conflict": 0, "target": config.LABEL_TARGET}
+    assert out["results"]["tune"]["iron_water"]["any"]["precision"]["value"] == 1.0
+
+
+def test_distance_report():
+    """Train sites t1 at 40.0 N and t2 at 40.0 N, 0.5 deg east. Tune u1 is 5 km north of t1,
+    u2 20 km north: share within 10 km 0.5, median 12.5 km. No test sites: None."""
+    north = lambda m: 40.0 + m / 110540.0
+    sites = _sites_ll([("t1", -79.0, 40.0), ("t2", -78.5, 40.0), ("u1", -79.0, north(5000)),
+                       ("u2", -79.0, north(20000)), ("t3", -70.0, 40.0)])
+    pairs = _pairs([("t1", "iron_water", "positive", "random", "train", True, True),
+                    ("t2", "vegetation_loss", "negative", "random", "train", True, True),
+                    ("u1", "iron_water", "positive", "random", "tune", True, True),
+                    ("u1", "vegetation_loss", "positive", "random", "tune", True, True),
+                    ("u2", "iron_water", "negative", "random", "tune", True, True)])
+    out = scoring.distance_report(pairs, sites)
+    assert out["tune"]["n"] == 2
+    assert out["tune"]["share_within"] == pytest.approx(0.5)
+    assert out["tune"]["median_m"] == pytest.approx(12500, abs=1)
+    assert out["test"] == {"n": 0, "share_within": None, "median_m": None}
+    no_train = scoring.distance_report(pairs[pairs["group"] == "tune"], sites)
+    assert no_train["tune"] == {"n": 2, "share_within": None, "median_m": None}
+
+
+def _score_script():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import score_labels
+    return score_labels
+
+
+def _score_inputs():
+    lab = _lab([("a", "iron_water", "positive"), ("b", "iron_water", "negative"),
+                ("c", "iron_water", "positive")])
+    recs = [_record("001", [("a", "iron_water", "flagged"), ("b", "iron_water", "random"),
+                            ("c", "iron_water", "flagged")])]
+    snap = _snap(iron_water={"flagged": ["a", "c"], "random": ["b"]})
+    split = _split({"a": "train", "b": "tune", "c": "test"})
+    sites = _sites_ll([("a", -79.0, 40.0), ("b", -79.0, 40.0), ("c", -79.0, 40.0)])   # as recorded
+    flags = _flags([("a", "2025-02-01", "iron_water"), ("c", "2025-02-01", "iron_water")])
+    return dict(labels=lab, records=recs, snapshot=snap, split=split, sites_meta=sites, flags=flags)
+
+
+def test_test_group_hidden_without_flag(tmp_path, capsys):
+    sl = _score_script()
+    code, summary = sl.report(tmp_path, test=False, seed=0, **_score_inputs())
+    assert code == 0
+    out_dir = tmp_path / "outputs" / "validation"
+    js = sorted(out_dir.glob("score_*.json"))
+    assert len(js) == 1 and js[0].with_suffix(".txt").exists()
+    data = json.loads(js[0].read_text())
+    assert set(data["results"]) == {"train", "tune"}
+    assert "Group test" not in js[0].with_suffix(".txt").read_text()
+    assert not (tmp_path / "data" / "labels" / "test_log.csv").exists()
+    assert "WARNING" not in capsys.readouterr().out
+    assert set(summary) == set(config.FLAG_TYPES)
+    assert set(summary["iron_water"]) == {"precision", "recall"}
+
+
+def test_test_log_written_with_flag(tmp_path, capsys):
+    sl = _score_script()
+    code, _ = sl.report(tmp_path, test=True, seed=0, **_score_inputs())
+    assert code == 0
+    log = tmp_path / "data" / "labels" / "test_log.csv"
+    out = capsys.readouterr().out
+    assert f"WARNING: test group scored; this run is logged in {log}" in out
+    rows = pd.read_csv(log, dtype=str, keep_default_na=False)
+    assert list(rows.columns) == ["time_utc", "git_commit", "config_hash", "flag_type",
+                                  "n_pairs", "precision", "recall_weighted"]
+    assert list(rows["flag_type"]) == list(config.FLAG_TYPES)
+    import hashlib
+    want = hashlib.sha256(json.dumps(config.settings_dict(), sort_keys=True).encode()).hexdigest()
+    assert set(rows["config_hash"]) == {want}
+    w = rows.set_index("flag_type").loc["iron_water"]
+    assert w["n_pairs"] == "1" and float(w["precision"]) == 1.0
+    data = json.loads(sorted((tmp_path / "outputs" / "validation").glob("*.json"))[0].read_text())
+    assert "test" in data["results"]
+    sl.report(tmp_path, test=True, seed=0, **_score_inputs())
+    assert len(pd.read_csv(log)) == 2 * len(config.FLAG_TYPES)   # appended, header once
+
+
+def test_score_without_labels_and_on_fresh_root(tmp_path, capsys):
+    sl = _score_script()
+    inputs = dict(_score_inputs(), labels=validation.empty_labels())
+    assert sl.report(tmp_path, test=False, seed=0, **inputs)[0] == 0
+    assert "No labels found" in capsys.readouterr().out
+    assert sl.main(["--root", str(tmp_path / "fresh")]) == 1
+    assert "registry" in capsys.readouterr().out.lower()
+
+
+def test_score_labels_script_round_trip(tmp_path, capsys):
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+    sl = _score_script()
+    reg = tmp_path / "data" / "registry"
+    reg.mkdir(parents=True)
+    sites = gpd.GeoDataFrame(
+        {"site_id": ["s1", "s2"], "source": "aml", "name": "n",
+         "site_type": "aml_feature", "feature_type": "Spoil Area"},
+        geometry=[Point(-79.0, 40.0).buffer(0.001), Point(-79.3, 40.3).buffer(0.001)], crs=4326)
+    sites.to_parquet(reg / "sites.parquet")
+    assert sl.main(["--root", str(tmp_path)]) == 1
+    assert "No Sentinel-2 observations found" in capsys.readouterr().out
+    obs = tmp_path / "outputs" / "s2" / "obs"
+    obs.mkdir(parents=True)
+    h = _hist(400, ("s1", "s2")).assign(source="aml", ndvi_mean=0.5, valid_frac=1.0,
+                                        iron_ratio_mean=1.0, iron_px_frac=0.0)
+    h.to_parquet(obs / "s2_obs_2022.parquet")
+    assert sl.main(["--root", str(tmp_path)]) == 0
+    assert "No labels found" in capsys.readouterr().out
+    assert list((tmp_path / "outputs" / "validation").glob("score_*.txt"))
