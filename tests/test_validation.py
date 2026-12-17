@@ -257,7 +257,7 @@ def test_allocation_serves_furthest_type_first():
            [(f"w{i}", "vegetation_loss", "negative") for i in range(5)]
     out = validation.draw_batch(snap, _lab(rows), 4, np.random.default_rng(1), today=TODAY)
     assert list(out["flag_type"]) == ["vegetation_loss", "iron_water"] * 2
-    assert list(out.columns) == ["site_id", "flag_type", "stratum", "repeat"]
+    assert list(out.columns) == ["site_id", "flag_type", "stratum", "repeat", "previous"]
     assert out["repeat"].dtype == bool
 
 
@@ -303,7 +303,7 @@ def test_repeat_share_and_age():
     out = validation.draw_batch(snap, young, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     assert not out["repeat"].any() and len(out) == 30
     # a pair already repeated is not repeated again
-    twice = pd.concat([old, old.assign(date_checked="2026-11-20")], ignore_index=True)
+    twice = pd.concat([old, old.assign(date_checked="2026-11-20", batch="002")], ignore_index=True)
     out = validation.draw_batch(snap, twice, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
     assert not out["repeat"].any()
 
@@ -410,7 +410,11 @@ def test_cli_options():
         ["--root", "/x", "--size", "5", "--seed", "9", "--labeller", "AF", "--review-for", "BB", "--resnapshot"])
     assert (a.root, a.size, a.seed, a.labeller, a.review_for, a.resnapshot) == ("/x", 5, 9, "AF", "BB", True)
     with pytest.raises(SystemExit):
-        label_batch.build_parser().parse_args(["--adjudicate"])
+        label_batch.build_parser().parse_args(["--bogus"])
+    a = label_batch.build_parser().parse_args(["--adjudicate"])
+    assert a.adjudicate
+    with pytest.raises(SystemExit):
+        label_batch._check_args(label_batch.build_parser().parse_args(["--adjudicate", "--review-for", "AF"]))
 
 
 def test_write_batch_round_trip(tmp_path):
@@ -659,3 +663,152 @@ def test_label_import_script_round_trip(tmp_path, capsys):
     (bdir / "batch_007.json").write_text(json.dumps(_import_record()))
     assert label_import.main([str(bdir / "batch_007.gpkg"), "--root", str(tmp_path)]) == 0
     assert len(validation.read_labels(tmp_path)) == 1
+
+
+# ---- Task 6: label resolution, adjudication draw, site id check ----
+
+RES_COLS = ["site_id", "flag_type", "final", "batch", "period_start", "period_end",
+            "labeller_count", "labellers", "n_rows"]
+
+
+def _res(rows):
+    return validation.resolve_labels(_lab(rows)).set_index(["site_id", "flag_type"])
+
+
+def test_conflict_detected():
+    lab = _lab([("a", "iron_water", "positive", {"labeller": "AF"}),
+                ("a", "iron_water", "negative", {"labeller": "BB", "batch": "002"})])
+    res = validation.resolve_labels(lab)
+    assert list(res.columns) == RES_COLS
+    r = res.iloc[0]
+    assert r["final"] == "conflict" and r["labeller_count"] == 2 and r["labellers"] == "AF,BB"
+    assert r["batch"] == "002" and r["n_rows"] == 2
+    con = validation.conflicts(lab)
+    assert list(con["site_id"]) == ["a"]
+    assert con.iloc[0]["previous"] == "AF:positive (batch 001); BB:negative (batch 002)"
+
+
+def test_unclear_yields_to_definite():
+    res = _res([("a", "iron_water", "unclear"), ("a", "iron_water", "negative", {"labeller": "BB"}),
+                ("b", "iron_water", "unclear"), ("c", "iron_water", "positive"),
+                ("c", "iron_water", "unclear", {"labeller": "BB"}),
+                ("d", "iron_water", "positive"), ("d", "iron_water", "positive", {"labeller": "BB"})])
+    assert res.loc[("a", "iron_water"), "final"] == "negative"
+    assert res.loc[("b", "iron_water"), "final"] == "unclear"
+    assert res.loc[("c", "iron_water"), "final"] == "positive"
+    assert res.loc[("d", "iron_water"), "final"] == "positive"
+
+
+def test_adjudicated_overrides():
+    res = _res([("a", "iron_water", "positive"), ("a", "iron_water", "negative", {"labeller": "BB"}),
+                ("a", "iron_water", "negative", {"source": "adjudicated", "batch": "003"}),
+                ("b", "iron_water", "positive", {"source": "adjudicated"}),
+                ("b", "iron_water", "negative", {"labeller": "BB"}),
+                ("c", "iron_water", "positive", {"source": "adjudicated"}),
+                ("c", "iron_water", "unclear", {"source": "adjudicated", "batch": "004"})])
+    assert res.loc[("a", "iron_water"), "final"] == "negative"
+    assert res.loc[("b", "iron_water"), "final"] == "positive"
+    assert res.loc[("c", "iron_water"), "final"] == "unclear"
+
+
+def test_resolve_ignores_unusable_and_duplicates():
+    res = _res([("old", "", "positive"), ("x", "iron_water", "n/a"), ("x", "iron_water", ""),
+                ("a", "iron_water", "positive"), ("a", "iron_water", "positive")])
+    assert list(res.index) == [("a", "iron_water")]
+    assert res.iloc[0]["n_rows"] == 1 and res.iloc[0]["labeller_count"] == 1
+    empty = validation.resolve_labels(validation.empty_labels())
+    assert list(empty.columns) == RES_COLS and empty.empty
+    assert validation.conflicts(validation.empty_labels()).empty
+
+
+def test_adjudicate_mode_draws_conflicts():
+    lab = _lab([("a", "iron_water", "positive"), ("a", "iron_water", "negative", {"labeller": "BB", "batch": "002"}),
+                ("b", "vegetation_loss", "positive"), ("b", "vegetation_loss", "positive", {"labeller": "BB"}),
+                ("c", "vegetation_loss", "positive"), ("c", "vegetation_loss", "negative", {"labeller": "BB"})])
+    snap = _snap(iron_water={"random": ["a"]})
+    out = validation.draw_batch(snap, lab, 10, np.random.default_rng(1), mode="adjudicate")
+    assert sorted(zip(out["site_id"], out["flag_type"], out["stratum"])) == [
+        ("a", "iron_water", "random"), ("c", "vegetation_loss", "unknown")]
+    assert not out["repeat"].any() and "previous" in out.columns
+    assert out.set_index("site_id").loc["a", "previous"].startswith("AF:positive")
+    out = validation.draw_batch(snap, lab, 10, np.random.default_rng(1), mode="adjudicate", valid_sites={"c"})
+    assert list(out["site_id"]) == ["c"]
+    out = validation.draw_batch(snap, lab, 1, np.random.default_rng(1), mode="adjudicate")
+    assert len(out) == 1
+    # stable schema in every mode
+    assert "previous" in validation.draw_batch(snap, lab, 3, np.random.default_rng(1)).columns
+    assert "previous" in validation.draw_batch(snap, lab, 3, np.random.default_rng(1), mode="review",
+                                               reviewer="ZZ").columns
+
+
+def test_batch_table_previous_column_only_for_adjudicate():
+    drawn = pd.DataFrame({"site_id": ["w1", "w1"], "flag_type": ["iron_water", "vegetation_loss"],
+                          "stratum": ["random", "random"], "repeat": [False, False],
+                          "previous": ["AF:positive (batch 001); BB:negative (batch 002)", "AF:positive (batch 001)"]})
+    periods = {("w1", "iron_water"): ("a", "b"), ("w1", "vegetation_loss"): ("a", "b")}
+    plain = validation.batch_table(drawn, _meta_xy(), periods)
+    assert "previous" not in plain.columns and len(plain.columns) == 19
+    adj = validation.batch_table(drawn, _meta_xy(), periods, adjudicate=True)
+    assert list(adj.columns)[-2:] == ["note", "previous"]
+    assert adj.iloc[0]["previous"] == ("iron_water: AF:positive (batch 001); BB:negative (batch 002)"
+                                       " || vegetation_loss: AF:positive (batch 001)")
+    # validate and import ignore the extra column
+    rec = {"mode": "adjudicate", "batch": "004", "pairs": [
+        {"site_id": "w1", "flag_type": t, "period_start": "a", "period_end": "b"}
+        for t in ("iron_water", "vegetation_loss")]}
+    adj.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    assert validation.validate_batch(adj, rec) == []
+    assert list(validation.batch_to_rows(adj, rec, date(2026, 12, 17))["source"]) == ["adjudicated"]
+
+
+def _rec(site, t, lon, lat, batch="001"):
+    return {"batch": batch, "pairs": [{"site_id": site, "flag_type": t, "lon": lon, "lat": lat}]}
+
+
+def _sites_ll(rows):
+    return pd.DataFrame(rows, columns=["site_id", "lon", "lat"])
+
+
+def test_moved_site_reported():
+    resolved = validation.resolve_labels(_lab([("a", "iron_water", "positive"), ("b", "iron_water", "positive")]))
+    recs = [{"batch": "001", "pairs": [
+        {"site_id": "a", "flag_type": "iron_water", "lon": -79.0, "lat": 40.0},
+        {"site_id": "b", "flag_type": "iron_water", "lon": -79.0, "lat": 40.0}]}]
+    dlat = lambda m: 40.0 + m / 110540.0
+    sites = _sites_ll([("a", -79.0, dlat(51)), ("b", -79.0, dlat(49))])
+    out = validation.check_site_ids(resolved, recs, sites)
+    assert list(out.columns) == ["site_id", "flag_type", "problem"]
+    assert list(zip(out["site_id"], out["problem"])) == [("a", "moved")]
+
+
+def test_missing_site_reported():
+    resolved = validation.resolve_labels(_lab([("a", "iron_water", "positive"), ("gone", "iron_water", "positive")]))
+    recs = [{"batch": "001", "pairs": [
+        {"site_id": "a", "flag_type": "iron_water", "lon": -79.0, "lat": 40.0},
+        {"site_id": "gone", "flag_type": "iron_water", "lon": -79.0, "lat": 40.0}]}]
+    out = validation.check_site_ids(resolved, recs, _sites_ll([("a", -79.0, 40.0)]))
+    assert list(zip(out["site_id"], out["problem"])) == [("gone", "missing")]
+    # latest record wins; a pair with no record is not reported
+    recs2 = [_rec("a", "iron_water", -70.0, 30.0, "001"), _rec("a", "iron_water", -79.0, 40.0, "002")]
+    assert validation.check_site_ids(resolved[resolved["site_id"] == "a"], recs2,
+                                     _sites_ll([("a", -79.0, 40.0)])).empty
+    assert validation.check_site_ids(resolved, [], _sites_ll([("a", -79.0, 40.0)])["site_id"].to_frame()
+                                     .assign(lon=-79.0, lat=40.0)).shape[0] == 1
+
+
+def test_import_prints_site_id_check(tmp_path, capsys):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_import
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    rec = _import_record()
+    code = label_import.import_batch(df, rec, tmp_path, sites_meta=_sites_ll([("zzz", -79.0, 40.0)]))
+    out = capsys.readouterr().out
+    assert code == 0 and "missing" in out
+
+
+def test_repeat_needs_two_distinct_batches():
+    snap = _snap(vegetation_loss={"random": _ids("n", 100) + ["a"]})
+    one = _lab([("a", "vegetation_loss", "positive", {"date_checked": "2026-11-01"})] * 2)
+    out = validation.draw_batch(snap, one, 30, np.random.default_rng(4), labeller="AF", today=TODAY)
+    assert list(out[out["repeat"]]["site_id"]) == ["a"]   # two rows, one batch: still eligible

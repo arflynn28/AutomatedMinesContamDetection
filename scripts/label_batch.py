@@ -11,6 +11,7 @@ Usage:
   python label_batch.py --size 20 --seed 7
   python label_batch.py --labeller AF         # repeats come from this labeller only
   python label_batch.py --review-for AF       # pairs labelled by others, not yet by AF
+  python label_batch.py --adjudicate          # pairs whose labels conflict
   python label_batch.py --resnapshot          # freeze new strata (starts a new sample)
 """
 
@@ -37,9 +38,16 @@ def build_parser():
                     help="initials; repeats are drawn from this labeller's earlier labels")
     ap.add_argument("--review-for", default=None, metavar="INITIALS",
                     help="draw pairs labelled by others and not yet by these initials")
+    ap.add_argument("--adjudicate", action="store_true",
+                    help="draw pairs whose labels conflict (positive against negative)")
     ap.add_argument("--resnapshot", action="store_true",
                     help="rebuild data/labels/strata.json (starts a new sample)")
     return ap
+
+
+def _check_args(args):
+    if args.adjudicate and args.review_for:
+        build_parser().error("--adjudicate and --review-for cannot be combined")
 
 
 def _latest_periods(labels):
@@ -99,7 +107,10 @@ def _run(args, root):
         print(f"Skipped {skipped} snapshot entries whose site_id is not in the current registry. "
               "Consider --resnapshot.")
     rng = np.random.default_rng(args.seed)
-    mode = "review" if args.review_for else "normal"
+    mode = "adjudicate" if args.adjudicate else "review" if args.review_for else "normal"
+    if mode == "adjudicate" and validation.conflicts(labels).empty:
+        print("No conflicting labels found. Nothing to adjudicate.")
+        return 1, {}
     drawn = validation.draw_batch(snapshot, labels, args.size, rng, mode=mode,
                                   reviewer=args.review_for, labeller=args.labeller,
                                   today=date.today(), valid_sites=valid)
@@ -111,7 +122,7 @@ def _run(args, root):
     periods = {}
     for r in drawn.itertuples():
         key = (r.site_id, r.flag_type)
-        if (r.repeat or mode == "review") and key in old:
+        if (r.repeat or mode in ("review", "adjudicate")) and key in old:
             periods[key] = old[key]
         else:
             periods[key] = validation.label_period(
@@ -119,7 +130,7 @@ def _run(args, root):
 
     groups = dict(zip(split["site_id"], split["group"]))
     points = sites_meta.set_index("site_id")[["lon", "lat"]]
-    table = validation.batch_table(drawn, sites_meta, periods)
+    table = validation.batch_table(drawn, sites_meta, periods, adjudicate=(mode == "adjudicate"))
     record = {
         "mode": mode,
         "seed": args.seed,
@@ -145,6 +156,7 @@ def _run(args, root):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    _check_args(args)
     root = config.resolve_root(args.root)
     repo_dir = Path(__file__).resolve().parent.parent
     code = 0

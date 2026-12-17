@@ -28,12 +28,30 @@ def build_parser():
     return ap
 
 
-def import_batch(gpkg_df, record, root):
+def import_batch(gpkg_df, record, root, sites_meta=None):
     """Validate and append; returns the exit code (0 written or nothing to write, 1 errors)."""
-    return _import(gpkg_df, record, root)[0]
+    return _import(gpkg_df, record, root, sites_meta)[0]
 
 
-def _import(gpkg_df, record, root):
+def _report_site_ids(rows, record, sites_meta):
+    """Print pairs of the batch whose site_id vanished or moved over 50 m (does not block)."""
+    from minewatch import validation
+
+    pairs = rows[["site_id", "flag_type"]].drop_duplicates()
+    problems = validation.check_site_ids(pairs, [record], sites_meta)
+    if problems.empty:
+        print("Site id check: no vanished or moved sites.")
+        return 0
+    print(f"Site id check: {len(problems)} pair(s) with a vanished or moved site "
+          "(excluded from scoring until resolved).")
+    for r in problems.head(20).itertuples():
+        print(f"  {r.site_id} {r.flag_type}: {r.problem}")
+    if len(problems) > 20:
+        print(f"  ... and {len(problems) - 20} more")
+    return int(len(problems))
+
+
+def _import(gpkg_df, record, root, sites_meta=None):
     from minewatch import validation
 
     batch = str(record.get("batch", ""))
@@ -51,7 +69,8 @@ def _import(gpkg_df, record, root):
     print(f"Wrote {len(rows)} label rows for batch {batch}.")
     for (flag_type, label), n in rows.groupby(["flag_type", "label"]).size().items():
         print(f"  {flag_type} {label}: {n}")
-    return 0, {"batch": batch, "rows": int(len(rows)), "errors": 0}
+    flagged = _report_site_ids(rows, record, sites_meta) if sites_meta is not None else 0
+    return 0, {"batch": batch, "rows": int(len(rows)), "errors": 0, "site_id_problems": flagged}
 
 
 def _run(args, root):
@@ -70,7 +89,14 @@ def _run(args, root):
 
     gdf = gpd.read_file(gpkg, layer="sites")
     df = pd.DataFrame(gdf.drop(columns=gdf.geometry.name)).astype(object)
-    return _import(df, record, root)
+    sites_meta = None
+    reg_path = root / "data" / "registry" / "sites.parquet"
+    if reg_path.exists():
+        from minewatch import s2
+        sites_meta = s2.site_metadata(gpd.read_parquet(reg_path))
+    else:
+        print(f"No registry at {reg_path}; the site id check is skipped.")
+    return _import(df, record, root, sites_meta)
 
 
 def main(argv=None):

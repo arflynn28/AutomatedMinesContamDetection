@@ -154,7 +154,7 @@ BATCH_COLUMNS = (
     "iron_water", "iron_bare_surface", "iron_other", "vegetation_loss",
     "iron_water_period", "iron_bare_surface_period", "iron_other_period",
     "vegetation_loss_period", "google_earth", "labeller", "imagery", "note")
-DRAWN_COLUMNS = ("site_id", "flag_type", "stratum", "repeat")
+DRAWN_COLUMNS = ("site_id", "flag_type", "stratum", "repeat", "previous")
 
 
 def empty_labels():
@@ -175,17 +175,20 @@ def read_labels(root):
 
 def _empty_drawn():
     return pd.DataFrame({"site_id": pd.Series(dtype=object), "flag_type": pd.Series(dtype=object),
-                         "stratum": pd.Series(dtype=object), "repeat": pd.Series(dtype=bool)})
+                         "stratum": pd.Series(dtype=object), "repeat": pd.Series(dtype=bool),
+                         "previous": pd.Series(dtype=object)})
 
 
 def _drawn_frame(rows):
     if not rows:
         return _empty_drawn()
+    rows = [tuple(r) + ("",) * (len(DRAWN_COLUMNS) - len(r)) for r in rows]
     df = pd.DataFrame(rows, columns=list(DRAWN_COLUMNS))
     df["site_id"] = df["site_id"].astype(object)
     df["flag_type"] = df["flag_type"].astype(object)
     df["stratum"] = df["stratum"].astype(object)
     df["repeat"] = df["repeat"].astype(bool)
+    df["previous"] = df["previous"].astype(object)
     return df
 
 
@@ -207,7 +210,7 @@ def _repeat_candidates(labels, today, labeller):
         img = img[img["labeller"] == labeller]
     found = set()
     for (site_id, flag_type, _), grp in img.groupby(["site_id", "flag_type", "labeller"]):
-        if len(grp) >= 2:
+        if grp["batch"].nunique() >= 2:      # already repeated in a later batch
             continue
         stamp = pd.to_datetime(grp["date_checked"].iloc[0], errors="coerce")
         if pd.isna(stamp):
@@ -215,6 +218,94 @@ def _repeat_candidates(labels, today, labeller):
         if (today - stamp.date()).days >= config.REPEAT_MIN_DAYS:
             found.add((site_id, flag_type))
     return sorted(found)
+
+
+RESOLVED_COLUMNS = ("site_id", "flag_type", "final", "batch", "period_start", "period_end",
+                    "labeller_count", "labellers", "n_rows")
+
+
+def resolve_labels(labels):
+    """One row per (site_id, flag_type) with the resolved label (spec 7.12 items 4 and 5).
+
+    Adjudicated rows override everything (latest wins); otherwise unclear yields to a
+    definite label and positive against negative is a conflict.
+    """
+    cols = list(RESOLVED_COLUMNS)
+    empty = pd.DataFrame({c: pd.Series(dtype="int64" if c in ("labeller_count", "n_rows") else object)
+                          for c in cols})
+    if labels is None or labels.empty:
+        return empty
+    use = labels[(labels["flag_type"] != "") & labels["label"].isin(REAL_LABELS)]
+    use = use.drop_duplicates(["site_id", "flag_type", "labeller", "batch", "label", "source"])
+    if use.empty:
+        return empty
+    rows = []
+    for (site_id, flag_type), grp in use.groupby(["site_id", "flag_type"], sort=True):
+        adj = grp[grp["source"] == "adjudicated"]
+        if not adj.empty:
+            final = adj["label"].iloc[-1]
+        else:
+            definite = set(grp["label"]) & set(DEFINITE_LABELS)
+            final = "conflict" if len(definite) == 2 else (definite.pop() if definite else "unclear")
+        names = sorted({n for n in grp["labeller"] if n})
+        last = grp.iloc[-1]
+        rows.append({"site_id": site_id, "flag_type": flag_type, "final": final,
+                     "batch": last["batch"], "period_start": last["period_start"],
+                     "period_end": last["period_end"], "labeller_count": len(names),
+                     "labellers": ",".join(names), "n_rows": len(grp)})
+    out = pd.DataFrame(rows, columns=cols)
+    for c in cols:
+        out[c] = out[c].astype("int64" if c in ("labeller_count", "n_rows") else object)
+    return out
+
+
+def conflicts(labels):
+    """Pairs whose resolved label is conflict, with the earlier labels as text in `previous`."""
+    res = resolve_labels(labels)
+    res = res[res["final"] == "conflict"]
+    cols = ["site_id", "flag_type", "previous"]
+    if res.empty:
+        return pd.DataFrame({c: pd.Series(dtype=object) for c in cols})
+    use = labels[(labels["flag_type"] != "") & labels["label"].isin(REAL_LABELS)]
+    use = use.drop_duplicates(["site_id", "flag_type", "labeller", "batch", "label", "source"])
+    out = []
+    for r in res.itertuples():
+        grp = use[(use["site_id"] == r.site_id) & (use["flag_type"] == r.flag_type)]
+        text = "; ".join(f"{g.labeller}:{g.label} (batch {g.batch})" for g in grp.itertuples())
+        out.append({"site_id": r.site_id, "flag_type": r.flag_type, "previous": text})
+    return pd.DataFrame(out, columns=cols).astype(object)
+
+
+def check_site_ids(resolved, records, sites_meta):
+    """List pairs whose site_id left the registry or whose stored point moved over 50 m.
+
+    records are batch record dicts; the latest record holding a pair supplies its stored
+    point. Pairs without a stored point are not reported. Distances use an
+    equirectangular approximation (metres), which is ample at 50 m.
+    """
+    stored = {}
+    for rec in records:
+        for p in rec.get("pairs", []):
+            if "lon" in p and "lat" in p:
+                stored[(p["site_id"], p["flag_type"])] = (float(p["lon"]), float(p["lat"]))
+    now = sites_meta.drop_duplicates("site_id").set_index("site_id")
+    problems = []
+    for site_id, flag_type in zip(resolved["site_id"], resolved["flag_type"]):
+        if site_id not in now.index:
+            problems.append((site_id, flag_type, "missing"))
+            continue
+        if (site_id, flag_type) not in stored:
+            continue
+        lon0, lat0 = stored[(site_id, flag_type)]
+        lon1, lat1 = float(now["lon"][site_id]), float(now["lat"][site_id])
+        dx = (lon1 - lon0) * math.cos(math.radians((lat0 + lat1) / 2)) * 111320.0
+        dy = (lat1 - lat0) * 110540.0
+        if math.hypot(dx, dy) > SITE_MOVE_M:
+            problems.append((site_id, flag_type, "moved"))
+    return pd.DataFrame(problems, columns=["site_id", "flag_type", "problem"]).astype(object)
+
+
+SITE_MOVE_M = 50.0
 
 
 def restrict_snapshot(snapshot, site_ids):
@@ -244,6 +335,8 @@ def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
         if not reviewer:
             raise ValueError("review mode needs a reviewer")
         return _draw_review(lookup, labels, size, rng, reviewer, valid_sites)
+    if mode == "adjudicate":
+        return _draw_adjudicate(lookup, labels, size, rng, valid_sites)
     if mode != "normal":
         raise ValueError(f"unknown mode: {mode}")
 
@@ -329,16 +422,33 @@ def _draw_review(lookup, labels, size, rng, reviewer, valid_sites=None):
     return _drawn_frame([(s, t, lookup.get((s, t), "unknown"), False) for s, t in chosen])
 
 
+def _draw_adjudicate(lookup, labels, size, rng, valid_sites=None):
+    con = conflicts(labels)
+    if valid_sites is not None:
+        con = con[con["site_id"].isin(valid_sites)]
+    con = con.sort_values(["site_id", "flag_type"], kind="stable").reset_index(drop=True)
+    chosen = [con.iloc[int(i)] for i in rng.permutation(len(con))[:size]]
+    return _drawn_frame([(r["site_id"], r["flag_type"], lookup.get((r["site_id"], r["flag_type"]), "unknown"),
+                          False, r["previous"]) for r in chosen])
+
+
 def _earth_link(lat, lon):
     return f"https://earth.google.com/web/@{lat},{lon},500a,800d,35y,0h,0t,0r"
 
 
-def batch_table(batch_df, sites_meta, periods):
-    """Blind batch table: one row per site, no stratum, group, flag status or index values."""
+def batch_table(batch_df, sites_meta, periods, adjudicate=False):
+    """Blind batch table: one row per site, no stratum, group, flag status or index values.
+
+    With adjudicate=True a trailing `previous` column lists the earlier labels (spec 7.12).
+    """
     meta = sites_meta.drop_duplicates("site_id").set_index("site_id")
     drawn = {}
-    for site_id, flag_type in zip(batch_df["site_id"], batch_df["flag_type"]):
+    prev = {}
+    previous = batch_df["previous"] if "previous" in batch_df.columns else [""] * len(batch_df)
+    for site_id, flag_type, text in zip(batch_df["site_id"], batch_df["flag_type"], previous):
         drawn.setdefault(site_id, set()).add(flag_type)
+        if adjudicate and text:
+            prev.setdefault(site_id, []).append((flag_type, text))
     out = []
     for site_id in sorted(drawn):
         row = {"site_id": site_id}
@@ -359,8 +469,12 @@ def batch_table(batch_df, sites_meta, periods):
         row["labeller"] = ""
         row["imagery"] = ""
         row["note"] = ""
+        if adjudicate:
+            row["previous"] = " || ".join(
+                f"{t}: {text}" for t, text in sorted(prev.get(site_id, [])))
         out.append(row)
-    return pd.DataFrame(out, columns=list(BATCH_COLUMNS))
+    columns = list(BATCH_COLUMNS) + (["previous"] if adjudicate else [])
+    return pd.DataFrame(out, columns=columns)
 
 
 def next_batch_number(batches_dir):
