@@ -21,8 +21,9 @@ Outputs (under <root>/data/registry/):
 
 import argparse
 import sys
+from pathlib import Path
 
-from minewatch import config, registry
+from minewatch import config, registry, runlog
 
 
 def build_parser():
@@ -42,7 +43,10 @@ def main(argv=None):
     if args.rebuild:
         args.only = []
     root = config.resolve_root(args.root)
-    summary = registry.build(root, list_only=args.list, only=args.only)
+    repo_dir = Path(__file__).resolve().parent.parent
+    with runlog.Run("build_registry", vars(args), root, repo_dir) as run:
+        summary = registry.build(root, list_only=args.list, only=args.only)
+        run.summary = {"features": summary}
     if args.list:
         return 0
     return 0 if summary else 1
