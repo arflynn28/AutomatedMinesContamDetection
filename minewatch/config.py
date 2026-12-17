@@ -45,6 +45,24 @@ SEASON_WINDOW_DAYS = 30
 MIN_BASELINE_OBS = 3
 
 # ---------------------------------------------------------------------------
+# Validation set (spec 2026-12-17-validation-set-design.md, section 7.9)
+# ---------------------------------------------------------------------------
+SPLIT_SEED = 20261217
+SPLIT_BLOCK_M = 10000          # block edge length in EPSG:5070 metres
+SPLIT_GAP_M = 1000             # each side of a block edge; together a 2 km strip
+SPLIT_SHARES = (60, 20, 20)    # train, tune, test (percent of blocks)
+LABEL_BATCH_SIZE = 30
+LABEL_TARGET = 50              # positives and negatives per flag type
+PERSIST_DAYS = 30
+BOOTSTRAP_N = 1000
+LABEL_PERIOD_DAYS = 365
+IRON_IMAGERY_LOOKBACK_DAYS = 365
+REPEAT_SHARE = 0.10
+REPEAT_MIN_DAYS = 14
+DISTANCE_REPORT_M = 10000
+FLAG_TYPES = ("iron_water", "iron_bare_surface", "iron_other", "vegetation_loss")
+
+# ---------------------------------------------------------------------------
 # Source layers (from build_registry.py).
 # Each entry names an ArcGIS REST service (or folder) and a text match for the
 # layer name. The registry builder looks up the layer id at run time, so layer
