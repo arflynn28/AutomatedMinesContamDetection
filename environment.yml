@@ -3,14 +3,21 @@ channels:
   - conda-forge
 dependencies:
   - python=3.12
-  - numpy
-  - pandas
   - geopandas
+  - pyogrio
+  - pyarrow
   - rasterio
+  - rioxarray
+  - xarray
+  - dask
+  - stackstac
   - odc-stac
   - pystac-client
   - planetary-computer
+  - duckdb
   - requests
-  - pyarrow
-  - pytest
+  - matplotlib
+  - numpy
+  - pandas
   - pip
+  - pytest
