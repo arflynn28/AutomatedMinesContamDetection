@@ -765,6 +765,32 @@ def test_adjudicated_overrides():
     assert res.loc[("c", "iron_water"), "final"] == "unclear"
 
 
+def test_correction_within_batch_keeps_last_row():
+    lab = _lab([("a", "iron_water", "positive"), ("a", "iron_water", "negative"),
+                ("b", "iron_water", "positive"), ("b", "iron_water", "negative"),
+                ("b", "iron_water", "negative", {"labeller": "BB"})])
+    res = validation.resolve_labels(lab).set_index(["site_id", "flag_type"])
+    assert res.loc[("a", "iron_water"), "final"] == "negative"
+    assert res.loc[("a", "iron_water"), "n_rows"] == 1
+    assert res.loc[("b", "iron_water"), "final"] == "negative"
+    assert validation.conflicts(lab).empty
+
+
+def test_adjudicated_correction_keeps_last_row():
+    adj = {"source": "adjudicated", "batch": "004"}
+    res = _res([("a", "iron_water", "positive", adj), ("a", "iron_water", "negative", adj),
+                ("a", "iron_water", "positive", adj)])
+    assert res.loc[("a", "iron_water"), "final"] == "positive"
+
+
+def test_agreement_uses_last_row_per_batch():
+    from minewatch import scoring as sc
+    lab = _lab([("a", "iron_water", "positive"), ("a", "iron_water", "negative"),
+                ("a", "iron_water", "negative", {"batch": "002"})])
+    w = sc.agreement(lab)["iron_water"]
+    assert w["repeat_n"] == 1 and w["repeat_agreement"] == 1.0
+
+
 def test_resolve_ignores_unusable_and_duplicates():
     res = _res([("old", "", "positive"), ("x", "iron_water", "n/a"), ("x", "iron_water", ""),
                 ("a", "iron_water", "positive"), ("a", "iron_water", "positive")])

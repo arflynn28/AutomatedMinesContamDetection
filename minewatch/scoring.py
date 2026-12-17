@@ -13,7 +13,7 @@ import pandas as pd
 
 from . import config
 from .validation import (DEFINITE_LABELS, REAL_LABELS, STRATA, check_site_ids, equirect_m,
-                         resolve_labels)
+                         resolve_labels, usable_labels)
 
 INSUFFICIENT = "insufficient data"
 WEIGHT_STRATA = ("flagged", "random")
@@ -248,6 +248,8 @@ def _kappa(a, b):
 def agreement(labels):
     """{flag_type: repeat agreement and Cohen's kappa}, from imagery rows with a labeller.
 
+    Rows pass through usable_labels first, so a correction within a batch counts once.
+
     Repeats: (pair, labeller) groups spanning 2 or more batches; agreement is the share whose
     labels are all equal. Kappa: pairs with 2 or more labellers, using the two alphabetically
     first and the latest label of each; None with fewer than 2 pairs or expected agreement 1.
@@ -255,9 +257,8 @@ def agreement(labels):
     if labels.empty:
         use = labels
     else:
-        use = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)
-                     & (labels["flag_type"] != "") & (labels["labeller"] != "")]
-        use = use.drop_duplicates(["site_id", "flag_type", "labeller", "batch", "label", "source"])
+        use = usable_labels(labels)
+        use = use[(use["source"] == "imagery") & (use["labeller"] != "")]
     out = {}
     for t in config.FLAG_TYPES:
         u = use[use["flag_type"] == t] if not use.empty else use

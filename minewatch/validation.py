@@ -247,6 +247,19 @@ def _repeat_candidates(labels, today, labeller):
     return sorted(found)
 
 
+LATEST_KEY = ["site_id", "flag_type", "labeller", "batch", "source"]
+
+
+def usable_labels(labels):
+    """Rows with a flag type and a real label, keeping the last row per LATEST_KEY.
+
+    labels.csv is append-only, so file order is time order: a label corrected within
+    the same batch by the same labeller replaces the earlier copy.
+    """
+    use = labels[(labels["flag_type"] != "") & labels["label"].isin(REAL_LABELS)]
+    return use.drop_duplicates(LATEST_KEY, keep="last")
+
+
 RESOLVED_COLUMNS = ("site_id", "flag_type", "final", "batch", "period_start", "period_end",
                     "labeller_count", "labellers", "n_rows")
 
@@ -262,8 +275,7 @@ def resolve_labels(labels):
                           for c in cols})
     if labels is None or labels.empty:
         return empty
-    use = labels[(labels["flag_type"] != "") & labels["label"].isin(REAL_LABELS)]
-    use = use.drop_duplicates(["site_id", "flag_type", "labeller", "batch", "label", "source"])
+    use = usable_labels(labels)
     if use.empty:
         return empty
     rows = []
@@ -293,8 +305,7 @@ def conflicts(labels):
     cols = ["site_id", "flag_type", "previous"]
     if res.empty:
         return pd.DataFrame({c: pd.Series(dtype=object) for c in cols})
-    use = labels[(labels["flag_type"] != "") & labels["label"].isin(REAL_LABELS)]
-    use = use.drop_duplicates(["site_id", "flag_type", "labeller", "batch", "label", "source"])
+    use = usable_labels(labels)
     out = []
     for r in res.itertuples():
         grp = use[(use["site_id"] == r.site_id) & (use["flag_type"] == r.flag_type)]
