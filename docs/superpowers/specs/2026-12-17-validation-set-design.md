@@ -109,21 +109,24 @@ Batch rules:
 2. Sites already labelled for a given flag type are not drawn again for that type.
 3. Draws rotate across flag types and strata so each batch holds a mix; within a stratum the order is random with a seed stored in the batch record.
 4. Sites from all 3 groups are drawn; the test group is labelled like the others.
-5. The stratum population sizes at draw time are stored, because recall weighting needs them (section 7.7).
+5. Strata are frozen (Claude's call, after the builder check). The first batch writes `data/labels/strata.json`: for each flag type and stratum, the full list of member site ids at that time. Later batches draw from these frozen lists, minus sites already labelled for that type. Recall weights use the frozen population sizes, so pooling across batches needs no per-batch correction. Membership changes only with `label_batch.py --resnapshot`, which starts a new sample; labels drawn under an older snapshot are then scored for precision only.
+6. Overlap (Claude's call): each site and flag type pair belongs to exactly one stratum, with priority `flagged`, then `agency`, then `random`.
+7. Allocation per batch (Claude's call): flag types are served in order of distance from the target (fewest of the scarcer label class first); within a type, draws alternate across its non-empty strata, with `agency` limited to one third of that type's draws.
 
 ### 7.5 Batch file (blind)
 
 1. Output: `data/labels/batches/batch_<NNN>.gpkg`, layer `sites`, EPSG:4326 footprints.
 2. Columns shown to the labeller: `site_id`, `name`, `site_type`, `feature_type`, `problem`, `lon`, `lat`, one column per flag type (`iron_water`, `iron_bare_surface`, `iron_other`, `vegetation_loss`), `imagery`, `note`.
-3. Flag columns start empty when applicable and `n/a` when not applicable.
+3. Flag columns start empty for the site and flag type pairs drawn into the batch, and `n/a` for every other column, whether not applicable or not drawn (Claude's call: a label on an undrawn pair has no stratum and would bias the estimates).
 4. No column reveals stratum, group, flag status, flag dates or index values (anti-goal 2). Agency positives are not marked; `flow_gpm` is withheld for the same reason.
-5. A server-side record `data/labels/batches/batch_<NNN>.json` holds, per site and flag type: stratum, group, and the stratum population size; plus batch seed, creation time and git commit.
+5. A server-side record `data/labels/batches/batch_<NNN>.json` holds, per drawn site and flag type: stratum, group, snapshot id, and the site's representative point; plus batch seed, creation time and git commit.
 6. The GeoPackage carries a default QGIS style (`layer_styles` table) that sets each flag column to a drop-down of `positive`, `negative`, `unclear`, `n/a`. If writing the style proves unreliable, plain text columns are acceptable; the import validates values either way (builder's call).
+7. Site id check (Claude's call): `site_id` comes from the source layer's OBJECTID, which a publisher can renumber. Import and scoring compare each labelled site's stored point with the current registry and report ids that vanished or moved more than 50 m; those labels are excluded until resolved.
 
 ### 7.6 Label import
 
 1. Input: a returned batch GeoPackage path.
-2. Checks: batch record exists; every `site_id` belongs to the batch; values are `positive`, `negative`, `unclear`, `n/a` or empty; `n/a` only on non-applicable types; no applicable type marked `n/a`.
+2. Checks: batch record exists; every `site_id` belongs to the batch; values are `positive`, `negative`, `unclear`, `n/a` or empty; a column prefilled `n/a` must still read `n/a`; a drawn column must not be changed to `n/a`.
 3. Errors list every bad row and nothing is written.
 4. Each non-empty applicable value becomes one row in `labels.csv`: `site_id`, `flag_type`, `label`, `source` = `imagery`, `date_checked` = import date, `note` = `imagery` column, then `note` column, joined with " | ".
 5. Empty values are skipped, so a partly labelled batch can be imported and the rest imported later.
@@ -138,7 +141,7 @@ Batch rules:
 4. Precision: among labelled sites predicted positive, the share labelled positive. Wilson 95% interval.
 5. Recall, weighted: from the `flagged` and `random` strata, each labelled site weighted by its stratum population divided by the labelled count in that stratum. Interval: 1,000 bootstrap resamples within strata, seed fixed.
 6. Recall, agency: share of labelled `agency` positives predicted positive (`iron_water` only). Wilson 95% interval.
-7. Persistence: share of flagged sites flagged again within 30 days (manual 13.4); needs no labels.
+7. Persistence: share of flag dates for which the same site has another flag of the same type within 30 days after it (manual 13.4); needs no labels.
 8. Groups: `train` and `tune` reported by default. `--test` adds the test group; every test scoring appends a line to `data/labels/test_log.csv` (time, git commit, config hash, counts, results) and prints a warning (anti-goal 3).
 9. Progress: counts of positive, negative and unclear labels per flag type against the 50 and 50 target.
 10. Output: `outputs/validation/score_<UTC>.json` and `.txt`; run manifest summary holds the per-type precision and recall.
