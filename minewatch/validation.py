@@ -393,3 +393,112 @@ def write_batch(root, table, sites, record):
     path = batches_dir / f"batch_{number}.json"
     path.write_text(json.dumps(record, indent=2, default=str) + "\n")
     return gpkg, path
+
+
+# ---- Label import (spec 7.6) ----
+
+ALLOWED_VALUES = ("positive", "negative", "unclear", "n/a", "")
+
+
+def _text(value):
+    """None, NaN and whitespace all read as an empty string."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip()
+
+
+def _drawn_by_site(record):
+    drawn = {}
+    for pair in record.get("pairs", []):
+        drawn.setdefault(pair["site_id"], set()).add(pair["flag_type"])
+    return drawn
+
+
+def validate_batch(gpkg_df, record):
+    """Return a list of error messages for a returned batch; an empty list means valid.
+
+    A record site absent from gpkg_df (a deleted row) is not an error.
+    """
+    missing = [c for c in ("site_id", "labeller", *config.FLAG_TYPES) if c not in gpkg_df.columns]
+    if missing:
+        return [f"Column missing from the GeoPackage: {', '.join(missing)}"]
+    drawn = _drawn_by_site(record)
+    errors = []
+    seen = set()
+    for _, row in gpkg_df.iterrows():
+        site_id = _text(row["site_id"])
+        if site_id not in drawn:
+            errors.append(f"{site_id}: site_id column: not part of this batch (added or renamed row)")
+            continue
+        if site_id in seen:
+            errors.append(f"{site_id}: site_id column: duplicate row")
+        seen.add(site_id)
+        any_label = False
+        for flag_type in config.FLAG_TYPES:
+            value = _text(row[flag_type]).lower()
+            if value not in ALLOWED_VALUES:
+                errors.append(f"{site_id}: {flag_type} column: invalid value '{_text(row[flag_type])}' "
+                              "(use positive, negative, unclear or leave empty)")
+            elif flag_type in drawn[site_id]:
+                if value == "n/a":
+                    errors.append(f"{site_id}: {flag_type} column: a drawn column must not be set to n/a")
+                elif value:
+                    any_label = True
+            elif value != "n/a":
+                errors.append(f"{site_id}: {flag_type} column: not drawn for this site, "
+                              "the n/a prefill was changed")
+        if any_label and not _text(row["labeller"]):
+            errors.append(f"{site_id}: labeller column: empty on a labelled row")
+    return errors
+
+
+def batch_to_rows(gpkg_df, record, today):
+    """One labels.csv row per drawn pair with a non-empty value. Call only on a valid batch."""
+    source = "adjudicated" if record.get("mode") == "adjudicate" else "imagery"
+    periods = {(p["site_id"], p["flag_type"]): (p["period_start"], p["period_end"])
+               for p in record.get("pairs", [])}
+    stamp = today.isoformat()
+    rows = []
+    for _, row in gpkg_df.iterrows():
+        site_id = _text(row["site_id"])
+        note = " | ".join(t for t in (_text(row.get("imagery")), _text(row.get("note"))) if t)
+        for flag_type in config.FLAG_TYPES:
+            if (site_id, flag_type) not in periods:
+                continue
+            value = _text(row[flag_type]).lower()
+            if not value:
+                continue
+            start, end = periods[(site_id, flag_type)]
+            rows.append({
+                "site_id": site_id, "flag_type": flag_type, "label": value, "source": source,
+                "date_checked": stamp, "labeller": _text(row["labeller"]).upper(),
+                "batch": str(record.get("batch", "")), "period_start": start, "period_end": end,
+                "note": note})
+    out = pd.DataFrame(rows, columns=list(LABEL_COLUMNS))
+    return out.astype(object)
+
+
+def append_labels(root, rows):
+    """Append rows to data/labels/labels.csv, creating it with a header when absent.
+
+    A file whose header differs from LABEL_COLUMNS (legacy) is rewritten whole.
+    """
+    label_dir = Path(root) / "data" / "labels"
+    label_dir.mkdir(parents=True, exist_ok=True)
+    path = label_dir / "labels.csv"
+    rows = rows[list(LABEL_COLUMNS)]
+    if not path.exists():
+        rows.to_csv(path, index=False)
+        return
+    with open(path, newline="") as fh:
+        header = fh.readline().strip().split(",")
+    if header == list(LABEL_COLUMNS):
+        rows.to_csv(path, mode="a", header=False, index=False)
+    else:
+        merged = pd.concat([read_labels(root), rows.astype(object)], ignore_index=True)
+        merged[list(LABEL_COLUMNS)].to_csv(path, index=False)

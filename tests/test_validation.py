@@ -463,3 +463,199 @@ def test_fresh_root_creates_snapshot(tmp_path, capsys):
     assert label_batch.main(["--root", str(tmp_path), "--size", "6", "--seed", "4"]) == 0
     assert (lab / "strata.json").read_text() == first
     assert (lab / "batches" / "batch_002.gpkg").exists()
+
+
+# ---- Task 5: label import ----
+
+def _import_record(mode="normal"):
+    p = ("2023-01-01", "2024-01-01")
+    pairs = [{"site_id": s, "flag_type": t, "stratum": "random", "group": "train", "repeat": False,
+              "period_start": p[0], "period_end": p[1], "lon": -79.1, "lat": 40.1}
+             for s, t in (("s1", "iron_water"), ("s1", "vegetation_loss"), ("s2", "vegetation_loss"))]
+    return {"batch": "007", "mode": mode, "pairs": pairs}
+
+
+def _import_gpkg():
+    rec = _import_record()
+    drawn = pd.DataFrame({"site_id": [p["site_id"] for p in rec["pairs"]],
+                          "flag_type": [p["flag_type"] for p in rec["pairs"]]})
+    meta = pd.DataFrame({"site_id": ["s1", "s2"], "name": ["a", "b"], "site_type": "aml_feature",
+                         "feature_type": "Spoil Area", "problem": "", "lon": -79.1, "lat": 40.1})
+    periods = {(p["site_id"], p["flag_type"]): (p["period_start"], p["period_end"]) for p in rec["pairs"]}
+    return validation.batch_table(drawn, meta, periods)
+
+
+def _row(df, site_id):
+    return df.index[df["site_id"] == site_id][0]
+
+
+def test_each_validation_error():
+    rec = _import_record()
+
+    def errors(edit):
+        df = _import_gpkg()
+        out = edit(df)
+        return validation.validate_batch(df if out is None else out, rec)
+
+    assert errors(lambda d: None) == []
+
+    def unknown(d):
+        d.loc[len(d)] = d.iloc[0].tolist()
+        d.loc[len(d) - 1, "site_id"] = "zz"
+    e = errors(unknown)
+    assert any("zz" in m for m in e)
+
+    def dup(d):
+        return pd.concat([d, d.iloc[[0]]], ignore_index=True)
+    assert any("s1" in m and "duplicate" in m.lower() for m in errors(dup))
+
+    def badval(d):
+        d.loc[_row(d, "s2"), "vegetation_loss"] = "maybe"
+        d.loc[_row(d, "s2"), "labeller"] = "AF"
+    e = errors(badval)
+    assert any("s2" in m and "vegetation_loss" in m and "maybe" in m for m in e)
+
+    def changed_na(d):
+        d.loc[_row(d, "s2"), "iron_water"] = "positive"
+    e = errors(changed_na)
+    assert any("s2" in m and "iron_water" in m for m in e)
+
+    def drawn_na(d):
+        d.loc[_row(d, "s1"), "iron_water"] = "n/a"
+    e = errors(drawn_na)
+    assert any("s1" in m and "iron_water" in m for m in e)
+
+    def no_labeller(d):
+        d.loc[_row(d, "s1"), "iron_water"] = "positive"
+    e = errors(no_labeller)
+    assert any("s1" in m and "labeller" in m for m in e)
+
+
+def test_none_nan_whitespace_and_case_tolerated():
+    df = _import_gpkg()
+    df["labeller"] = df["labeller"].astype(object)
+    df.loc[0, "iron_water"] = " Positive "
+    df.loc[0, "labeller"] = " af "
+    df.loc[0, "imagery"] = None
+    df.loc[0, "note"] = float("nan")
+    df.loc[1, "vegetation_loss"] = None
+    assert validation.validate_batch(df, _import_record()) == []
+    rows = validation.batch_to_rows(df, _import_record(), date(2026, 12, 17))
+    assert list(rows["label"]) == ["positive"] and rows.loc[0, "labeller"] == "AF"
+    assert rows.loc[0, "note"] == ""
+
+
+def test_batch_to_rows_fields():
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "vegetation_loss", "labeller", "imagery", "note"]] = \
+        ["positive", "unclear", "af", "Google Earth 2025-06", "orange"]
+    rows = validation.batch_to_rows(df, _import_record(), date(2026, 12, 17))
+    assert list(rows.columns) == list(validation.LABEL_COLUMNS)
+    assert list(zip(rows["site_id"], rows["flag_type"], rows["label"])) == [
+        ("s1", "iron_water", "positive"), ("s1", "vegetation_loss", "unclear")]
+    r = rows.iloc[0]
+    assert (r["source"], r["date_checked"], r["labeller"], r["batch"]) == \
+        ("imagery", "2026-12-17", "AF", "007")
+    assert (r["period_start"], r["period_end"]) == ("2023-01-01", "2024-01-01")
+    assert r["note"] == "Google Earth 2025-06 | orange"
+    assert all(rows[c].dtype == object for c in rows.columns)
+
+
+def test_nothing_written_on_error(tmp_path, capsys):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_import
+    df = _import_gpkg()
+    df.loc[0, "iron_water"] = "positive"  # empty labeller -> error
+    rec = _import_record()
+    errs = validation.validate_batch(df, rec)
+    assert errs
+    code = label_import.import_batch(df, rec, tmp_path)
+    out = capsys.readouterr().out
+    assert code == 1 and "Nothing written." in out and "s1" in out
+    assert not (tmp_path / "data" / "labels" / "labels.csv").exists()
+
+
+def test_partial_batch_imports_labelled_rows_only(tmp_path, capsys):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_import
+    df = _import_gpkg()
+    df.loc[_row(df, "s2"), ["vegetation_loss", "labeller"]] = ["negative", "af"]
+    rec = _import_record()
+    assert label_import.import_batch(df, rec, tmp_path) == 0
+    got = validation.read_labels(tmp_path)
+    assert list(zip(got["site_id"], got["flag_type"], got["label"])) == [("s2", "vegetation_loss", "negative")]
+    assert "vegetation_loss" in capsys.readouterr().out
+    # the rest later: appended, not overwritten
+    df.loc[_row(df, "s1"), ["iron_water", "labeller"]] = ["positive", "af"]
+    assert label_import.import_batch(df, rec, tmp_path) == 0
+    assert len(validation.read_labels(tmp_path)) == 3  # s2 repeated by design (appended)
+
+
+def test_deleted_row_is_unlabelled():
+    df = _import_gpkg()
+    df.loc[_row(df, "s2"), ["vegetation_loss", "labeller"]] = ["negative", "af"]
+    df.loc[_row(df, "s1"), ["iron_water", "labeller"]] = ["positive", "af"]
+    gone = df[df["site_id"] != "s1"]
+    rec = _import_record()
+    assert validation.validate_batch(gone, rec) == []
+    rows = validation.batch_to_rows(gone, rec, date(2026, 12, 17))
+    assert list(rows["site_id"]) == ["s2"]
+
+
+def test_added_or_renamed_site_rejected():
+    df = _import_gpkg()
+    df.loc[_row(df, "s2"), "site_id"] = "s2-renamed"
+    errs = validation.validate_batch(df, _import_record())
+    assert any("s2-renamed" in m for m in errs)
+
+
+def test_header_created_when_absent(tmp_path):
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    rows = validation.batch_to_rows(df, _import_record(), date(2026, 12, 17))
+    validation.append_labels(tmp_path, rows)
+    path = tmp_path / "data" / "labels" / "labels.csv"
+    assert path.read_text().splitlines()[0] == ",".join(validation.LABEL_COLUMNS)
+    validation.append_labels(tmp_path, rows)
+    assert len(path.read_text().splitlines()) == 3
+    assert len(validation.read_labels(tmp_path)) == 2
+
+
+def test_adjudicated_source():
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    rows = validation.batch_to_rows(df, _import_record("adjudicate"), date(2026, 12, 17))
+    assert list(rows["source"]) == ["adjudicated"]
+
+
+def test_legacy_rows_kept(tmp_path):
+    lab = tmp_path / "data" / "labels"
+    lab.mkdir(parents=True)
+    (lab / "labels.csv").write_text("site_id,label,date_checked,note\nold1,positive,2025-01-01,legacy\n")
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    rows = validation.batch_to_rows(df, _import_record(), date(2026, 12, 17))
+    validation.append_labels(tmp_path, rows)
+    text = (lab / "labels.csv").read_text().splitlines()
+    assert text[0] == ",".join(validation.LABEL_COLUMNS)
+    got = validation.read_labels(tmp_path)
+    assert list(got["site_id"]) == ["old1", "s1"]
+    assert got.loc[0, "flag_type"] == "" and got.loc[0, "note"] == "legacy"
+
+
+def test_label_import_script_round_trip(tmp_path, capsys):
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_import
+    bdir = tmp_path / "data" / "labels" / "batches"
+    bdir.mkdir(parents=True)
+    df = _import_gpkg()
+    df.loc[0, ["iron_water", "labeller"]] = ["positive", "af"]
+    g = gpd.GeoDataFrame(df, geometry=[Point(-79.1, 40.1)] * len(df), crs=4326)
+    g.to_file(bdir / "batch_007.gpkg", layer="sites", driver="GPKG")
+    assert label_import.main([str(bdir / "batch_007.gpkg"), "--root", str(tmp_path)]) == 1
+    assert "record" in capsys.readouterr().out.lower()
+    (bdir / "batch_007.json").write_text(json.dumps(_import_record()))
+    assert label_import.main([str(bdir / "batch_007.gpkg"), "--root", str(tmp_path)]) == 0
+    assert len(validation.read_labels(tmp_path)) == 1
