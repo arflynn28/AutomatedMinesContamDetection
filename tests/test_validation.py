@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+
 import pytest
 
 from minewatch import config, validation
@@ -215,3 +218,224 @@ def test_period_seed_reproducible():
     f = _flags([])
     a = [validation.label_period("random", "w1", "iron_water", f, hist, np.random.default_rng(7)) for _ in range(2)]
     assert a[0] == a[1]
+
+
+# ---- Task 4: batch drawing and batch files ----
+
+import json
+from datetime import date
+
+LABEL_COLS = list(validation.LABEL_COLUMNS)
+
+
+def _lab(rows):
+    base = {"source": "imagery", "date_checked": "2026-01-01", "labeller": "AF",
+            "batch": "001", "period_start": "2025-01-01", "period_end": "2026-01-01", "note": ""}
+    return pd.DataFrame([{**base, **dict(zip(("site_id", "flag_type", "label"), r[:3])), **(r[3] if len(r) > 3 else {})}
+                         for r in rows], columns=LABEL_COLS).astype(object)
+
+
+def _snap(**per_type):
+    strata = {t: {s: [] for s in validation.STRATA} for t in config.FLAG_TYPES}
+    for t, d in per_type.items():
+        strata[t].update(d)
+    return {"snapshot_id": "S1", "created_utc": "x", "strata": strata}
+
+
+def _ids(prefix, n):
+    return [f"{prefix}{i:03d}" for i in range(n)]
+
+
+TODAY = date(2026, 12, 17)
+
+
+def test_allocation_serves_furthest_type_first():
+    snap = _snap(iron_water={"random": _ids("a", 20)}, vegetation_loss={"random": _ids("v", 20)})
+    rows = [(f"x{i}", "iron_water", "positive") for i in range(30)] + \
+           [(f"y{i}", "iron_water", "negative") for i in range(30)] + \
+           [(f"z{i}", "vegetation_loss", "positive") for i in range(5)] + \
+           [(f"w{i}", "vegetation_loss", "negative") for i in range(5)]
+    out = validation.draw_batch(snap, _lab(rows), 4, np.random.default_rng(1), today=TODAY)
+    assert list(out["flag_type"]) == ["vegetation_loss", "iron_water"] * 2
+    assert list(out.columns) == ["site_id", "flag_type", "stratum", "repeat"]
+    assert out["repeat"].dtype == bool
+
+
+def test_agency_capped_one_third():
+    snap = _snap(iron_water={"agency": _ids("g", 50), "random": _ids("r", 50)})
+    out = validation.draw_batch(snap, validation.empty_labels(), 30, np.random.default_rng(2), today=TODAY)
+    iw = out[out["flag_type"] == "iron_water"]
+    assert len(iw) == 30
+    assert (iw["stratum"] == "agency").sum() <= 10
+    # agency only: the cap stops the draw rather than breaking it
+    only = _snap(iron_water={"agency": _ids("g", 50)})
+    out = validation.draw_batch(only, validation.empty_labels(), 30, np.random.default_rng(2), today=TODAY)
+    assert len(out) <= 1
+
+
+def test_already_labelled_not_redrawn():
+    snap = _snap(vegetation_loss={"flagged": ["a", "b"], "random": ["c", "d"]})
+    lab = _lab([("a", "vegetation_loss", "unclear"), ("c", "iron_water", "positive")])
+    out = validation.draw_batch(snap, lab, 10, np.random.default_rng(3), today=TODAY)
+    assert set(out["site_id"]) == {"b", "c", "d"}
+    assert not out.duplicated(["site_id", "flag_type"]).any()
+
+
+def test_repeat_share_and_age():
+    ids = _ids("s", 40)
+    snap = _snap(vegetation_loss={"random": ids + _ids("n", 100)})
+    old = _lab([(i, "vegetation_loss", "positive", {"date_checked": "2026-11-01"}) for i in ids[:20]])
+    young = _lab([(i, "vegetation_loss", "negative", {"date_checked": "2026-12-10"}) for i in ids[20:]])
+    lab = pd.concat([old, young], ignore_index=True)
+    out = validation.draw_batch(snap, lab, 30, np.random.default_rng(4), today=TODAY)
+    rep = out[out["repeat"]]
+    assert len(rep) == 3 and len(out) == 30
+    assert set(rep["site_id"]) <= set(ids[:20])
+    # other labeller: no repeats
+    out = validation.draw_batch(snap, lab, 30, np.random.default_rng(4), labeller="ZZ", today=TODAY)
+    assert not out["repeat"].any()
+    # only young labels: no repeats, all slots still drawn
+    out = validation.draw_batch(snap, young, 30, np.random.default_rng(4), today=TODAY)
+    assert not out["repeat"].any() and len(out) == 30
+    # a pair already repeated is not repeated again
+    twice = pd.concat([old, old.assign(date_checked="2026-11-20")], ignore_index=True)
+    out = validation.draw_batch(snap, twice, 30, np.random.default_rng(4), today=TODAY)
+    assert not out["repeat"].any()
+
+
+def test_review_mode_excludes_own_labels():
+    lab = _lab([("a", "iron_water", "positive", {"labeller": "BB"}),
+                ("b", "iron_water", "negative", {"labeller": "BB"}),
+                ("b", "iron_water", "negative", {"labeller": "AF"}),
+                ("c", "vegetation_loss", "unclear", {"labeller": "AF"}),
+                ("d", "iron_water", "positive", {"labeller": "BB"})])
+    snap = _snap(iron_water={"random": ["a", "b"]})
+    out = validation.draw_batch(snap, lab, 10, np.random.default_rng(5), mode="review", reviewer="AF")
+    assert sorted(zip(out["site_id"], out["flag_type"])) == [("a", "iron_water"), ("d", "iron_water")]
+    assert dict(zip(out["site_id"], out["stratum"])) == {"a": "random", "d": "unknown"}
+    assert not out["repeat"].any()
+    with pytest.raises(ValueError):
+        validation.draw_batch(snap, lab, 10, np.random.default_rng(5), mode="review")
+
+
+def _meta_xy():
+    m = _meta()
+    m["lon"] = [-79.1, -79.2, -79.3, -79.4]
+    m["lat"] = [40.1, 40.2, 40.3, 40.4]
+    return m
+
+
+def test_batch_has_no_hidden_columns():
+    drawn = pd.DataFrame({"site_id": ["w1", "w1", "lw"],
+                          "flag_type": ["iron_water", "vegetation_loss", "vegetation_loss"],
+                          "stratum": ["agency", "flagged", "random"], "repeat": [False, True, False]})
+    periods = {("w1", "iron_water"): ("2023-01-01", "2024-01-01"),
+               ("w1", "vegetation_loss"): ("2022-05-01", "2023-05-01"),
+               ("lw", "vegetation_loss"): ("2022-06-01", "2023-06-01")}
+    t = validation.batch_table(drawn, _meta_xy(), periods)
+    assert list(t.columns) == [
+        "site_id", "name", "site_type", "feature_type", "problem", "lon", "lat",
+        "iron_water", "iron_bare_surface", "iron_other", "vegetation_loss",
+        "iron_water_period", "iron_bare_surface_period", "iron_other_period",
+        "vegetation_loss_period", "google_earth", "labeller", "imagery", "note"]
+    for hidden in ("flow_gpm", "stratum", "group", "flag", "repeat"):
+        assert hidden not in t.columns
+    assert list(t["site_id"]) == ["lw", "w1"]
+    assert t["problem"].tolist() == ["", ""]
+
+
+def test_undrawn_columns_prefilled_na():
+    drawn = pd.DataFrame({"site_id": ["w1"], "flag_type": ["iron_water"],
+                          "stratum": ["random"], "repeat": [False]})
+    t = validation.batch_table(drawn, _meta_xy(), {("w1", "iron_water"): ("2023-01-01", "2024-01-01")})
+    r = t.iloc[0]
+    assert r["iron_water"] == "" and r["iron_water_period"] == "2023-01-01 to 2024-01-01"
+    for f in ("iron_bare_surface", "iron_other", "vegetation_loss"):
+        assert r[f] == "n/a" and r[f + "_period"] == ""
+    assert r["google_earth"] == "https://earth.google.com/web/@40.1,-79.1,500a,800d,35y,0h,0t,0r"
+    assert r["labeller"] == "" and r["imagery"] == "" and r["note"] == ""
+
+
+def test_next_batch_number_and_read_labels(tmp_path):
+    d = tmp_path / "b"
+    assert validation.next_batch_number(d) == "001"
+    d.mkdir()
+    (d / "batch_001.json").write_text("{}")
+    (d / "batch_004.gpkg").write_text("")
+    (d / "notes.txt").write_text("")
+    assert validation.next_batch_number(d) == "005"
+    empty = validation.read_labels(tmp_path)
+    assert list(empty.columns) == LABEL_COLS and empty.empty
+    assert (empty.dtypes == object).all()
+    lab = tmp_path / "data" / "labels"
+    lab.mkdir(parents=True)
+    (lab / "labels.csv").write_text("site_id,flag_type,label,source,date_checked,labeller,batch,note\n"
+                                    "a,iron_water,n/a,imagery,2026-01-01,AF,001,\n")
+    got = validation.read_labels(tmp_path)
+    assert set(LABEL_COLS) <= set(got.columns)
+    assert got.loc[0, "label"] == "n/a" and got.loc[0, "period_start"] == ""
+
+
+def test_cli_options():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_batch
+    a = label_batch.build_parser().parse_args([])
+    assert a.size == config.LABEL_BATCH_SIZE and a.review_for is None and not a.resnapshot
+    assert a.root is None and a.labeller is None
+    a = label_batch.build_parser().parse_args(
+        ["--root", "/x", "--size", "5", "--seed", "9", "--labeller", "AF", "--review-for", "BB", "--resnapshot"])
+    assert (a.root, a.size, a.seed, a.labeller, a.review_for, a.resnapshot) == ("/x", 5, 9, "AF", "BB", True)
+    with pytest.raises(SystemExit):
+        label_batch.build_parser().parse_args(["--adjudicate"])
+
+
+def test_write_batch_round_trip(tmp_path):
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+    sites = gpd.GeoDataFrame({"site_id": ["w1", "lw"]}, geometry=[Point(-79.1, 40.1), Point(-79.3, 40.3)], crs=4326)
+    drawn = pd.DataFrame({"site_id": ["w1", "lw"], "flag_type": ["iron_water", "vegetation_loss"],
+                          "stratum": ["random", "random"], "repeat": [False, False]})
+    periods = {("w1", "iron_water"): ("2023-01-01", "2024-01-01"),
+               ("lw", "vegetation_loss"): ("2023-01-01", "2024-01-01")}
+    table = validation.batch_table(drawn, _meta_xy(), periods)
+    g1, j1 = validation.write_batch(tmp_path, table, sites, {"mode": "normal", "pairs": []})
+    g2, j2 = validation.write_batch(tmp_path, table, sites, {"mode": "normal", "pairs": []})
+    assert g1.name == "batch_001.gpkg" and g2.name == "batch_002.gpkg"
+    back = gpd.read_file(g1, layer="sites")
+    assert list(back.columns) == list(table.columns) + ["geometry"]
+    assert back.crs.to_epsg() == 4326
+    assert json.loads(j2.read_text())["batch"] == "002"
+
+
+def test_fresh_root_creates_snapshot(tmp_path, capsys):
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import Point
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    import label_batch
+    # nothing at all: says what is missing
+    assert label_batch.main(["--root", str(tmp_path)]) == 1
+    assert "registry" in capsys.readouterr().out.lower()
+    reg = tmp_path / "data" / "registry"
+    reg.mkdir(parents=True)
+    sites = gpd.GeoDataFrame(
+        {"site_id": [f"s{i}" for i in range(40)], "source": "aml", "name": "n",
+         "site_type": "aml_feature", "feature_type": "Spoil Area"},
+        geometry=[Point(-79.0 - i * 0.07, 40.0 + i * 0.05).buffer(0.001) for i in range(40)], crs=4326)
+    sites.to_parquet(reg / "sites.parquet")
+    assert label_batch.main(["--root", str(tmp_path)]) == 1
+    assert "No Sentinel-2 observations found" in capsys.readouterr().out
+    obs = tmp_path / "outputs" / "s2" / "obs"
+    obs.mkdir(parents=True)
+    h = _hist(400, tuple(sites["site_id"])).assign(
+        ndvi_mean=0.5, valid_frac=1.0, iron_ratio_mean=1.0, iron_px_frac=0.0)
+    h.to_parquet(obs / "s2_obs_2022.parquet")
+    assert label_batch.main(["--root", str(tmp_path), "--size", "6", "--seed", "3"]) == 0
+    lab = tmp_path / "data" / "labels"
+    assert (lab / "strata.json").exists() and (lab / "split.csv").exists()
+    assert (lab / "batches" / "batch_001.gpkg").exists()
+    rec = json.loads((lab / "batches" / "batch_001.json").read_text())
+    assert rec["seed"] == 3 and len(rec["pairs"]) <= 6 and rec["snapshot_id"]
+    first = (lab / "strata.json").read_text()
+    assert label_batch.main(["--root", str(tmp_path), "--size", "6", "--seed", "4"]) == 0
+    assert (lab / "strata.json").read_text() == first
+    assert (lab / "batches" / "batch_002.gpkg").exists()

@@ -4,8 +4,10 @@ Geospatial imports stay inside functions so the module loads without them.
 """
 
 import hashlib
+import json
 import math
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pandas as pd
 
@@ -141,3 +143,229 @@ def label_period(stratum, site_id, flag_type, flags, hist, rng):
     if start + length > hi:
         start = max(lo, hi - length)
     return start.isoformat(), (start + length).isoformat()
+
+
+LABEL_COLUMNS = ("site_id", "flag_type", "label", "source", "date_checked", "labeller",
+                 "batch", "period_start", "period_end", "note")
+DEFINITE_LABELS = ("positive", "negative")
+REAL_LABELS = ("positive", "negative", "unclear")
+BATCH_COLUMNS = (
+    "site_id", "name", "site_type", "feature_type", "problem", "lon", "lat",
+    "iron_water", "iron_bare_surface", "iron_other", "vegetation_loss",
+    "iron_water_period", "iron_bare_surface_period", "iron_other_period",
+    "vegetation_loss_period", "google_earth", "labeller", "imagery", "note")
+DRAWN_COLUMNS = ("site_id", "flag_type", "stratum", "repeat")
+
+
+def empty_labels():
+    return pd.DataFrame({c: pd.Series(dtype=object) for c in LABEL_COLUMNS})
+
+
+def read_labels(root):
+    """Read data/labels/labels.csv as strings; a missing file gives an empty frame."""
+    path = Path(root) / "data" / "labels" / "labels.csv"
+    if not path.exists():
+        return empty_labels()
+    df = pd.read_csv(path, dtype=str, keep_default_na=False)
+    for col in LABEL_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    return df.astype(object)
+
+
+def _empty_drawn():
+    return pd.DataFrame({"site_id": pd.Series(dtype=object), "flag_type": pd.Series(dtype=object),
+                         "stratum": pd.Series(dtype=object), "repeat": pd.Series(dtype=bool)})
+
+
+def _drawn_frame(rows):
+    if not rows:
+        return _empty_drawn()
+    df = pd.DataFrame(rows, columns=list(DRAWN_COLUMNS))
+    df["site_id"] = df["site_id"].astype(object)
+    df["flag_type"] = df["flag_type"].astype(object)
+    df["stratum"] = df["stratum"].astype(object)
+    df["repeat"] = df["repeat"].astype(bool)
+    return df
+
+
+def _stratum_lookup(snapshot):
+    lookup = {}
+    for flag_type, per_type in snapshot.get("strata", {}).items():
+        for stratum, ids in per_type.items():
+            for site_id in ids:
+                lookup[(site_id, flag_type)] = stratum
+    return lookup
+
+
+def _repeat_candidates(labels, today, labeller):
+    """Sorted (site_id, flag_type) pairs eligible for a repeat label."""
+    if labels.empty:
+        return []
+    img = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)]
+    if labeller:
+        img = img[img["labeller"] == labeller]
+    found = set()
+    for (site_id, flag_type, _), grp in img.groupby(["site_id", "flag_type", "labeller"]):
+        if len(grp) >= 2:
+            continue
+        stamp = pd.to_datetime(grp["date_checked"].iloc[0], errors="coerce")
+        if pd.isna(stamp):
+            continue
+        if (today - stamp.date()).days >= config.REPEAT_MIN_DAYS:
+            found.add((site_id, flag_type))
+    return sorted(found)
+
+
+def draw_batch(snapshot, labels, size, rng, mode="normal", reviewer=None,
+               labeller=None, today=None):
+    """Draw (site_id, flag_type) pairs for one batch; size counts pairs. See spec 7.4 and 7.12."""
+    today = today or date.today()
+    lookup = _stratum_lookup(snapshot)
+    if mode == "review":
+        if not reviewer:
+            raise ValueError("review mode needs a reviewer")
+        return _draw_review(lookup, labels, size, rng, reviewer)
+    if mode != "normal":
+        raise ValueError(f"unknown mode: {mode}")
+
+    strata = snapshot.get("strata", {})
+    # Label counts and deficits per type.
+    deficit = {}
+    for t in config.FLAG_TYPES:
+        own = labels[labels["flag_type"] == t] if not labels.empty else labels
+        pos = int((own["label"] == "positive").sum()) if not own.empty else 0
+        neg = int((own["label"] == "negative").sum()) if not own.empty else 0
+        deficit[t] = max(0, config.LABEL_TARGET - min(pos, neg))
+    order = sorted(config.FLAG_TYPES, key=lambda t: (-deficit[t], config.FLAG_TYPES.index(t)))
+
+    rows = []
+    taken = set()
+
+    # Repeats.
+    n_repeat = int(size * config.REPEAT_SHARE + 1e-9)
+    cands = _repeat_candidates(labels, today, labeller)
+    if n_repeat and cands:
+        for i in rng.permutation(len(cands))[:n_repeat]:
+            site_id, flag_type = cands[int(i)]
+            rows.append((site_id, flag_type, lookup.get((site_id, flag_type), "unknown"), True))
+            taken.add((site_id, flag_type))
+
+    # New draws.
+    pools = {}
+    for t in order:
+        labelled = set(labels.loc[labels["flag_type"] == t, "site_id"]) if not labels.empty else set()
+        for s in STRATA:
+            ids = [i for i in strata.get(t, {}).get(s, [])
+                   if i not in labelled and (i, t) not in taken]
+            ids = sorted(ids)
+            pools[(t, s)] = [ids[int(k)] for k in rng.permutation(len(ids))]
+    drawn_total = {t: 0 for t in order}
+    drawn_agency = {t: 0 for t in order}
+    pointer = {t: 0 for t in order}
+
+    def next_pair(t):
+        for step in range(len(STRATA)):
+            idx = (pointer[t] + step) % len(STRATA)
+            s = STRATA[idx]
+            if not pools[(t, s)]:
+                continue
+            if s == "agency" and (drawn_agency[t] + 1) * 3 > drawn_total[t] + 1:
+                continue
+            pointer[t] = (idx + 1) % len(STRATA)
+            drawn_total[t] += 1
+            if s == "agency":
+                drawn_agency[t] += 1
+            return pools[(t, s)].pop(0), s
+        return None
+
+    while len(rows) < size:
+        progress = False
+        for t in order:
+            if len(rows) >= size:
+                break
+            got = next_pair(t)
+            if got is not None:
+                rows.append((got[0], t, got[1], False))
+                progress = True
+        if not progress:
+            break
+    return _drawn_frame(rows)
+
+
+def _draw_review(lookup, labels, size, rng, reviewer):
+    if labels.empty:
+        return _empty_drawn()
+    img = labels[(labels["source"] == "imagery") & labels["label"].isin(REAL_LABELS)]
+    mine = set(zip(img.loc[img["labeller"] == reviewer, "site_id"],
+                   img.loc[img["labeller"] == reviewer, "flag_type"]))
+    other = img[(img["labeller"] != reviewer) & (img["labeller"] != "")]
+    pairs = sorted(set(zip(other["site_id"], other["flag_type"])) - mine)
+    chosen = [pairs[int(i)] for i in rng.permutation(len(pairs))[:size]]
+    return _drawn_frame([(s, t, lookup.get((s, t), "unknown"), False) for s, t in chosen])
+
+
+def _earth_link(lat, lon):
+    return f"https://earth.google.com/web/@{lat},{lon},500a,800d,35y,0h,0t,0r"
+
+
+def batch_table(batch_df, sites_meta, periods):
+    """Blind batch table: one row per site, no stratum, group, flag status or index values."""
+    meta = sites_meta.drop_duplicates("site_id").set_index("site_id")
+    drawn = {}
+    for site_id, flag_type in zip(batch_df["site_id"], batch_df["flag_type"]):
+        drawn.setdefault(site_id, set()).add(flag_type)
+    out = []
+    for site_id in sorted(drawn):
+        row = {"site_id": site_id}
+        for col in ("name", "site_type", "feature_type", "problem"):
+            val = meta[col].get(site_id) if col in meta.columns else None
+            row[col] = "" if val is None or pd.isna(val) else str(val)
+        row["lon"] = float(meta["lon"][site_id])
+        row["lat"] = float(meta["lat"][site_id])
+        for t in config.FLAG_TYPES:
+            if t in drawn[site_id]:
+                start, end = periods[(site_id, t)]
+                row[t] = ""
+                row[f"{t}_period"] = f"{start} to {end}"
+            else:
+                row[t] = "n/a"
+                row[f"{t}_period"] = ""
+        row["google_earth"] = _earth_link(row["lat"], row["lon"])
+        row["labeller"] = ""
+        row["imagery"] = ""
+        row["note"] = ""
+        out.append(row)
+    return pd.DataFrame(out, columns=list(BATCH_COLUMNS))
+
+
+def next_batch_number(batches_dir):
+    """Next free 3-digit batch number as text."""
+    batches_dir = Path(batches_dir)
+    used = []
+    if batches_dir.exists():
+        for p in batches_dir.glob("batch_*"):
+            tail = p.stem[len("batch_"):]
+            if tail.isdigit():
+                used.append(int(tail))
+    return f"{max(used, default=0) + 1:03d}"
+
+
+def write_batch(root, table, sites, record):
+    """Write batch_<NNN>.gpkg (layer sites, EPSG:4326) and batch_<NNN>.json. Returns both paths."""
+    import geopandas as gpd
+
+    batches_dir = Path(root) / "data" / "labels" / "batches"
+    batches_dir.mkdir(parents=True, exist_ok=True)
+    number = next_batch_number(batches_dir)
+    geom = sites.drop_duplicates("site_id").set_index("site_id").geometry
+    missing = [s for s in table["site_id"] if s not in geom.index]
+    if missing:
+        raise ValueError(f"sites missing from the registry: {missing}")
+    gdf = gpd.GeoDataFrame(table.copy(), geometry=list(geom.loc[table["site_id"]]), crs="EPSG:4326")
+    gpkg = batches_dir / f"batch_{number}.gpkg"
+    gdf.to_file(gpkg, layer="sites", driver="GPKG")
+    record = dict(record, batch=number)
+    path = batches_dir / f"batch_{number}.json"
+    path.write_text(json.dumps(record, indent=2, default=str) + "\n")
+    return gpkg, path
