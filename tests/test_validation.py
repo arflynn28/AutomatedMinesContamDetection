@@ -1132,10 +1132,10 @@ def test_prediction_uses_period():
                     ("b", "2025-03-01", "iron_water"),
                     ("b", "2025-03-01", "iron_water"),        # same date twice: one date
                     ("b", "2025-08-01", "iron_water"),
-                    ("c", "2019-01-01", "iron_water"),        # no period: any date
+                    ("c", "2019-01-01", "iron_water"),        # no period: no prediction
                     ("d", "2025-03-01", "iron_water")])       # other flag type
     out = scoring.predict(pairs, flags).set_index("site_id")
-    assert list(out["pred_any"]) == [False, True, True, False]
+    assert list(out["pred_any"]) == [False, True, False, False]
     assert list(out["pred_persistent"]) == [False, True, False, False]
     empty = scoring.predict(pairs, _flags([]))
     assert not empty["pred_any"].any() and empty["pred_any"].dtype == bool
@@ -1258,6 +1258,24 @@ def test_empty_type_reported():
     assert out["progress"]["iron_other"] == {"positive": 0, "negative": 0, "unclear": 0,
                                              "conflict": 0, "target": config.LABEL_TARGET}
     assert out["results"]["tune"]["iron_water"]["any"]["precision"]["value"] == 1.0
+
+
+def test_pairs_without_period_excluded_from_scores():
+    lab = _lab([("a", "iron_water", "positive"),
+                ("b", "iron_water", "positive", {"period_start": "", "period_end": ""}),
+                ("c", "iron_water", "negative", {"period_end": ""})])
+    recs = [_record("001", [(s, "iron_water", "flagged") for s in "abc"])]
+    out = scoring.score_all(lab, recs, _snap(iron_water={"flagged": ["a", "b", "c"]}),
+                            _split({"a": "tune", "b": "tune", "c": "tune"}),
+                            _sites_ll([(s, -79.0, 40.0) for s in "abc"]),
+                            _flags([(s, "2025-02-01", "iron_water") for s in "abc"]),
+                            groups=("tune",), seed=0)
+    assert out["excluded"]["no_period"] == 2
+    assert out["n_scored_pairs"] == 1
+    iw = out["results"]["tune"]["iron_water"]
+    assert iw["n_pos"] == 1 and iw["n_neg"] == 0
+    assert iw["any"]["precision"]["n"] == 1 and iw["any"]["precision"]["value"] == 1.0
+    assert out["distance"]["tune"]["n"] == 3        # the distance report needs no period
 
 
 def test_distance_report():

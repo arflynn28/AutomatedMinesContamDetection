@@ -69,13 +69,18 @@ def scored_pairs(resolved, records, snapshot, split, sites_meta=None):
     return out, excluded
 
 
+def _text_of(value):
+    return "" if value is None or (isinstance(value, float) and math.isnan(value)) else str(value).strip()
+
+
 def _day(value):
     return pd.to_datetime(str(value)[:10], errors="coerce") if value else pd.NaT
 
 
 def predict(pairs, flags):
     """Add pred_any (flagged on 1 or more dates in the pair's half-open period) and
-    pred_persistent (2 or more distinct dates). An empty period bound is unbounded."""
+    pred_persistent (2 or more distinct dates). A pair with an empty period bound gets no
+    prediction (both False); score_all leaves such pairs out (ruling R11)."""
     dates = {}
     if not flags.empty:
         f = flags[["site_id", "flag", "date"]].copy()
@@ -87,16 +92,11 @@ def predict(pairs, flags):
     for site_id, flag_type, start, end in zip(pairs["site_id"], pairs["flag_type"],
                                               pairs["period_start"], pairs["period_end"]):
         d = dates.get((site_id, flag_type))
-        if d is None:
+        start, end = _day(start), _day(end)
+        if d is None or pd.isna(start) or pd.isna(end):
             counts.append(0)
             continue
-        inside = np.ones(len(d), dtype=bool)
-        start, end = _day(start), _day(end)
-        if not pd.isna(start):
-            inside &= d >= start
-        if not pd.isna(end):
-            inside &= d < end
-        counts.append(int(inside.sum()))
+        counts.append(int(((d >= start) & (d < end)).sum()))
     out = pairs.copy()
     counts = np.array(counts, dtype=int)
     out["pred_any"] = (counts >= 1).astype(bool)
@@ -299,11 +299,20 @@ def progress(resolved):
 
 
 def score_all(labels, records, snapshot, split, sites_meta, flags, groups=("train", "tune"), seed=0):
-    """Every scoring result as one JSON-ready dict."""
+    """Every scoring result as one JSON-ready dict.
+
+    Pairs without a full period are left out of every prediction-based metric and counted
+    in excluded["no_period"]; the distance report still includes them.
+    """
     resolved = resolve_labels(labels)
     pairs, excluded = scored_pairs(resolved, records, snapshot, split, sites_meta)
     excluded["no_flag_type"] = int((labels["flag_type"] == "").sum()) if not labels.empty else 0
-    pairs = predict(pairs, flags)
+    distance = distance_report(pairs, sites_meta)
+    has_period = pd.Series([bool(_text_of(a)) and bool(_text_of(b))
+                            for a, b in zip(pairs["period_start"], pairs["period_end"])],
+                           index=pairs.index, dtype=bool)
+    excluded["no_period"] = int((~has_period).sum())
+    pairs = predict(pairs[has_period], flags)
     rng = np.random.default_rng(seed)
     results = {g: {t: score_type(pairs, snapshot, t, g, rng, split) for t in config.FLAG_TYPES}
                for g in groups}
@@ -311,4 +320,4 @@ def score_all(labels, records, snapshot, split, sites_meta, flags, groups=("trai
             "groups": list(groups), "seed": seed, "n_scored_pairs": int(len(pairs)),
             "excluded": excluded, "progress": progress(resolved), "results": results,
             "persistence": persistence(flags), "agreement": agreement(labels),
-            "distance": distance_report(pairs, sites_meta)}
+            "distance": distance}
