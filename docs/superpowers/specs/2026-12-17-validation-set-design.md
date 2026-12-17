@@ -1,7 +1,7 @@
 # Validation set: design
 
 Date: 2026-12-17
-Status: draft for approval
+Status: approved by the owner 2026-12-17
 Manual reference: Build and Operations Manual, Part 13 and section 16.1
 
 ## 1. Intent
