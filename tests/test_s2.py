@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from minewatch import s2
+from minewatch import runlog, s2
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "s2_sites.py"
 
@@ -55,8 +55,13 @@ def test_run_with_no_scenes(monkeypatch, tmp_path):
     gpd = pytest.importorskip("geopandas")
     from shapely.geometry import Point
 
-    monkeypatch.delenv("HC_PING_URL", raising=False)
+    base = "https://hc.invalid/ping/abc"
+    monkeypatch.setenv("HC_PING_URL", base)
     monkeypatch.delenv("NTFY_TOPIC", raising=False)
+    gets, posts = [], []
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: gets.append(url))
+    monkeypatch.setattr(runlog.requests, "post",
+                        lambda url, data=None, **kw: posts.append(url))
     reg = tmp_path / "data" / "registry"
     reg.mkdir(parents=True)
     sites = gpd.GeoDataFrame(
@@ -79,3 +84,6 @@ def test_run_with_no_scenes(monkeypatch, tmp_path):
     data = json.loads(manifests[0].read_text())
     assert data["status"] == "ok"
     assert data["summary"] == {"days": [], "scenes": 0, "obs_rows": 0, "flags": {}}
+    assert gets == [base + "/start", base]
+    assert posts == []
+    assert not any(u.endswith("/fail") for u in gets + posts)
