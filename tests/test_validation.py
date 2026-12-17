@@ -194,15 +194,16 @@ def test_period_length_and_centre():
     s, e = validation.label_period("flagged", "w1", "iron_water", flags, hist, rng)
     assert s == lo.isoformat() and (date.fromisoformat(e) - lo).days == 365
     # clipping at the end keeps length
+    # (hi is inclusive, so the half-open period ends the day after it)
     flags = _flags([("w1", "2024-03-01", "iron_water")])
     s, e = validation.label_period("flagged", "w1", "iron_water", flags, hist, rng)
-    assert e == hi.isoformat() and (hi - date.fromisoformat(s)).days == 365
+    assert e == "2024-03-11" and (date.fromisoformat(e) - date.fromisoformat(s)).days == 365
     # random: centred on an observed date when unclipped
     s, e = validation.label_period("random", "w2", "iron_water", flags, hist, np.random.default_rng(5))
     assert (date.fromisoformat(e) - date.fromisoformat(s)).days == 365
     # short history
     short = _hist(100)
-    assert validation.label_period("random", "w1", "iron_water", flags, short, rng) == ("2022-01-01", "2022-04-10")
+    assert validation.label_period("random", "w1", "iron_water", flags, short, rng) == ("2022-01-01", "2022-04-11")
 
 
 def test_random_period_centred_on_observed_date():
@@ -211,6 +212,59 @@ def test_random_period_centred_on_observed_date():
     hist.loc[(hist["site_id"] == "w2") & (hist["date"] != "2023-02-01"), "n_valid"] = 0
     s, e = validation.label_period("random", "w2", "iron_water", _flags([]), hist, np.random.default_rng(0))
     assert date.fromisoformat(s) == date(2023, 2, 1) - timedelta(days=182)
+
+
+def test_flag_on_newest_date_is_inside_period():
+    hist = _hist(800)
+    hi = "2024-03-10"
+    flags = _flags([("w1", hi, "iron_water")])
+    s, e = validation.label_period("flagged", "w1", "iron_water", flags, hist, np.random.default_rng(0))
+    assert s <= hi < e
+    pairs = pd.DataFrame({"site_id": ["w1"], "flag_type": ["iron_water"], "final": ["positive"],
+                          "period_start": [s], "period_end": [e]})
+    from minewatch import scoring as sc
+    assert bool(sc.predict(pairs, flags)["pred_any"].iloc[0])
+
+
+def _sparse_hist(site, valid_dates):
+    hist = _hist(800)
+    keep = (hist["site_id"] != site) | hist["date"].isin(valid_dates)
+    hist.loc[~keep, "n_valid"] = 0
+    return hist
+
+
+def test_decoy_centre_snaps_flag_date_to_nearest_observed_date():
+    from datetime import date, timedelta
+    half = timedelta(days=config.LABEL_PERIOD_DAYS // 2)
+    hist = _sparse_hist("w2", ["2023-01-01", "2023-03-01"])
+    flags = _flags([("w1", "2023-02-10", "iron_water"), ("lw", "2023-01-02", "vegetation_loss")])
+    for stratum in ("random", "agency"):
+        s, _ = validation.label_period(stratum, "w2", "iron_water", flags, hist,
+                                       np.random.default_rng(0))
+        assert date.fromisoformat(s) == date(2023, 3, 1) - half
+    # equal distance: the earlier observed date wins
+    hist = _sparse_hist("w2", ["2023-01-01", "2023-01-31"])
+    flags = _flags([("w1", "2023-01-16", "iron_water")])
+    s, _ = validation.label_period("random", "w2", "iron_water", flags, hist, np.random.default_rng(0))
+    assert date.fromisoformat(s) == date(2023, 1, 1) - half
+
+
+def test_decoy_centre_is_observed_and_reproducible():
+    from datetime import date, timedelta
+    half = timedelta(days=config.LABEL_PERIOD_DAYS // 2)
+    valid = [d.date().isoformat() for d in pd.date_range("2023-01-01", "2023-08-01", freq="17D")]
+    hist = _sparse_hist("w2", valid)
+    flags = _flags([("w1", d, "iron_water") for d in ("2022-02-01", "2023-04-04", "2023-06-20",
+                                                      "2024-01-15")])
+    centres = set()
+    for seed in range(20):
+        a = validation.label_period("random", "w2", "iron_water", flags, hist, np.random.default_rng(seed))
+        b = validation.label_period("random", "w2", "iron_water", flags, hist, np.random.default_rng(seed))
+        assert a == b
+        centre = (date.fromisoformat(a[0]) + half).isoformat()
+        assert centre in valid
+        centres.add(centre)
+    assert len(centres) > 1
 
 
 def test_period_seed_reproducible():

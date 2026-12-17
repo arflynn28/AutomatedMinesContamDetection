@@ -121,27 +121,54 @@ def build_snapshot(pairs, flags, sites_meta, now=None):
             "strata": strata}
 
 
+def _day(value):
+    return date.fromisoformat(str(value)[:10])
+
+
+def _decoy_centre(site_id, flag_type, flags, hist, rng):
+    """Centre for a pair without its own flag (random and agency strata).
+
+    A flag date of the same flag type, drawn at random from flags, is snapped to the
+    site's nearest observed date with n_valid >= MIN_VALID_PX (ties: the earlier date),
+    so decoy periods follow the timing of flagged periods. Without flags of that type a
+    random observed date of the site is used.
+    """
+    ok = sorted(set(hist.loc[(hist["site_id"] == site_id)
+                             & (hist["n_valid"] >= config.MIN_VALID_PX), "date"]))
+    same = flags[flags["flag"] == flag_type] if not flags.empty else flags
+    flag_days = sorted(pd.to_datetime(same["date"].astype(str).str[:10], errors="coerce")
+                       .dropna().dt.date) if not same.empty else []
+    if not flag_days:
+        return _day(rng.choice(ok))
+    target = flag_days[int(rng.integers(len(flag_days)))]
+    observed = sorted({_day(d) for d in ok})
+    return min(observed, key=lambda d: (abs((d - target).days), d))
+
+
 def label_period(stratum, site_id, flag_type, flags, hist, rng):
-    """Return (start, end) ISO dates of a 365-day period (half-open) for one pair, per spec 7.10."""
+    """Return (start, end) ISO dates of a 365-day period (half-open) for one pair, per spec 7.10.
+
+    The newest history date hi is inside the history, so the period may end on hi + 1 day.
+    Flagged pairs are centred on their first flag date; other pairs on _decoy_centre.
+    """
     dates = pd.to_datetime(hist["date"])
     lo, hi = dates.min().date(), dates.max().date()
+    stop = hi + timedelta(days=1)          # exclusive end of the history
     length = timedelta(days=config.LABEL_PERIOD_DAYS)
-    if hi - lo < length:
-        return lo.isoformat(), hi.isoformat()
+    if stop - lo < length:
+        return lo.isoformat(), stop.isoformat()
     centre = None
     if stratum == "flagged" and not flags.empty:
         own = flags[(flags["site_id"] == site_id) & (flags["flag"] == flag_type)]
         if not own.empty:
             centre = pd.to_datetime(own["date"]).min().date()
     if centre is None:
-        ok = sorted(set(hist.loc[(hist["site_id"] == site_id)
-                                 & (hist["n_valid"] >= config.MIN_VALID_PX), "date"]))
-        centre = date.fromisoformat(str(rng.choice(ok))[:10])
+        centre = _decoy_centre(site_id, flag_type, flags, hist, rng)
     start = centre - timedelta(days=config.LABEL_PERIOD_DAYS // 2)
     if start < lo:
         start = lo
-    if start + length > hi:
-        start = max(lo, hi - length)
+    if start + length > stop:
+        start = max(lo, stop - length)
     return start.isoformat(), (start + length).isoformat()
 
 
