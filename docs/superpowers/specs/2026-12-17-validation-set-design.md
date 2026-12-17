@@ -60,7 +60,11 @@ Options offered: flagged only; stratified; simple random; flagged plus agency po
 
 Options offered: AML complex; HUC-12 watershed; 0.25 degree cells; county; 10 km blocks with a 1 km gap; coal region. Chosen: 10 km square blocks with a 1 km gap, blocks assigned 60, 20, 20 percent to train, tune, test.
 
-### 6.6 Scope
+### 6.6 Period a label describes
+
+Raised by the builder check: a label and a flag can describe different years. Options offered: any image from 2017 on; newest image only; a date range shown per site with decoy ranges for unflagged sites; two labels per type; iron only; Esri imagery dates only. Chosen: a date range shown per site and flag type (section 7.10).
+
+### 6.7 Scope
 
 Options offered: scoring only with manual tuning; plus sweep; plus automatic F1 pick; plus manual-13.4 pick written to a settings file; scoring only now and tuning later. Chosen: scoring only now; tuning is a separate project.
 
@@ -116,7 +120,7 @@ Batch rules:
 ### 7.5 Batch file (blind)
 
 1. Output: `data/labels/batches/batch_<NNN>.gpkg`, layer `sites`, EPSG:4326 footprints.
-2. Columns shown to the labeller: `site_id`, `name`, `site_type`, `feature_type`, `problem`, `lon`, `lat`, one column per flag type (`iron_water`, `iron_bare_surface`, `iron_other`, `vegetation_loss`), `imagery`, `note`.
+2. Columns shown to the labeller: `site_id`, `name`, `site_type`, `feature_type`, `problem`, `lon`, `lat`, one column per flag type (`iron_water`, `iron_bare_surface`, `iron_other`, `vegetation_loss`), one period column per flag type (`iron_water_period` and so on, text `YYYY-MM-DD to YYYY-MM-DD`, empty when not drawn), `imagery`, `note`.
 3. Flag columns start empty for the site and flag type pairs drawn into the batch, and `n/a` for every other column, whether not applicable or not drawn (Claude's call: a label on an undrawn pair has no stratum and would bias the estimates).
 4. No column reveals stratum, group, flag status, flag dates or index values (anti-goal 2). Agency positives are not marked; `flow_gpm` is withheld for the same reason.
 5. A server-side record `data/labels/batches/batch_<NNN>.json` holds, per drawn site and flag type: stratum, group, snapshot id, and the site's representative point; plus batch seed, creation time and git commit.
@@ -137,7 +141,7 @@ Batch rules:
 
 1. Inputs: `labels.csv`, all batch records, recomputed flags (7.3).
 2. Labels used: latest row per site and flag type; `unclear` rows are counted and excluded.
-3. Prediction per site and flag type: flagged on at least 1 date. A second prediction, `persistent`, requires 2 or more dates.
+3. Prediction per site and flag type: flagged on at least 1 date inside the pair's period (7.10). A second prediction, `persistent`, requires 2 or more dates inside the period.
 4. Precision: among labelled sites predicted positive, the share labelled positive. Wilson 95% interval.
 5. Recall, weighted: from the `flagged` and `random` strata, each labelled site weighted by its stratum population divided by the labelled count in that stratum. Interval: 1,000 bootstrap resamples within strata, seed fixed.
 6. Recall, agency: share of labelled `agency` positives predicted positive (`iron_water` only). Wilson 95% interval.
@@ -171,6 +175,21 @@ Written as part of this project:
 6. `LABEL_TARGET = 50` (positives and negatives per flag type)
 7. `PERSIST_DAYS = 30`
 8. `BOOTSTRAP_N = 1000`
+9. `LABEL_PERIOD_DAYS = 365`
+10. `IRON_IMAGERY_LOOKBACK_DAYS = 365`
+
+### 7.10 Label periods
+
+1. Every drawn site and flag type pair gets one period of fixed length `LABEL_PERIOD_DAYS` (365), so period length reveals nothing.
+2. `flagged` pairs: the period is centred on the pair's first flag date.
+3. `random` and `agency` pairs: the period is centred on a date drawn at random (batch seed) from the site's observation dates with `n_valid >= MIN_VALID_PX`.
+4. Periods are clipped to the observation history; the length is kept by shifting, not shortening, where the history allows.
+5. The period is stored in the batch record and copied into the label row; `labels.csv` gains the columns `period_start` and `period_end` (existing rows keep them empty and are scored for nothing that needs a period).
+6. Meaning of a label:
+   1. Iron types: the condition shown by clear imagery captured inside the period or up to 12 months before its start (staining persists).
+   2. `vegetation_loss`: cover present in an image at or before the period start and lost in an image inside the period or after it.
+   3. `unclear` when no clear image meets these rules.
+7. The guide (7.8) states these rules and tells the labeller to record the image year in `imagery`.
 
 ## 8. Testing
 
@@ -178,12 +197,13 @@ Written as part of this project:
 2. Categories: helper agrees with `build_flags` on every iron category case in the existing flag tests.
 3. Sampling: strata contents; already-labelled exclusion; `gap` and unobserved sites excluded; seed reproducibility; no hidden column leaks into the GeoPackage.
 4. Import: each validation error; partial batch; repeated label appended; `labels.csv` header created when absent.
-5. Scoring: hand-computed precision, weighted recall and Wilson interval on synthetic labels; `unclear` excluded; test group absent without `--test`; test log line written with it.
-6. Geospatial tests skip without geopandas, as in the foundation; the server run is the check.
+5. Periods: equal length for every stratum; flagged periods contain the first flag date; decoy dates come from observed dates; clipping keeps the length.
+6. Scoring: hand-computed precision, weighted recall and Wilson interval on synthetic labels; `unclear` excluded; test group absent without `--test`; test log line written with it.
+7. Geospatial tests skip without geopandas, as in the foundation; the server run is the check.
 
 ## 9. Risks
 
-1. Imagery dates lag the Sentinel-2 record (latest statewide NAIP 2024; Esri World Imagery dates vary), so recent `vegetation_loss` flags will often be `unclear`.
+1. The Sentinel-2 history starts in June 2025 and the newest statewide imagery is NAIP 2024 (Esri World Imagery dates vary). Iron labels can use the 12-month lookback; most `vegetation_loss` pairs will be `unclear` until imagery from 2025 or later appears, which slows that flag type toward its target.
 2. Orange water can be hidden by canopy in leaf-on imagery; leaf-off PEMA imagery helps.
 3. Agency positives are biased toward known, flowing discharges.
 4. With about 400 labels, intervals stay wide; the scores guide tuning but are not final accuracy figures.
