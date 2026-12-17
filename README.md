@@ -8,10 +8,9 @@ Minewatch monitors the environmental impact of Pennsylvania coal mines using fre
 
 1. Clone the repository to `~/minewatch/repo`.
 2. Change to the repository directory: `cd ~/minewatch/repo`
-3. Check out the `foundation` branch until it is merged: `git checkout foundation`
-4. Create the environment with micromamba from `environment.yml`: `micromamba create -n geo -f environment.yml`
-5. Activate the environment: `micromamba activate geo`
-6. Install the package in editable mode: `pip install -e .`
+3. Create the environment with micromamba from `environment.yml`: `micromamba create -n geo -f environment.yml`
+4. Activate the environment: `micromamba activate geo`
+5. Install the package in editable mode: `pip install -e .`
 
 ## Commands
 
