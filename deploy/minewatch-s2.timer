@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Minewatch Sentinel-2 site monitor daily
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 America/New_York
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Minewatch Sentinel-2 site monitor
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+User=arflynn28
+WorkingDirectory=/home/arflynn28/minewatch/repo
+EnvironmentFile=/etc/minewatch.env
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/home/arflynn28/micromamba/envs/geo/bin/python -u /home/arflynn28/minewatch/repo/scripts/s2_sites.py
+StandardOutput=append:/home/arflynn28/minewatch/logs/s2.log
+StandardError=append:/home/arflynn28/minewatch/logs/s2.log
