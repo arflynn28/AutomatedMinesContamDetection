@@ -1,0 +1,16 @@
+name: minewatch
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy
+  - pandas
+  - geopandas
+  - rasterio
+  - odc-stac
+  - pystac-client
+  - planetary-computer
+  - requests
+  - pyarrow
+  - pytest
+  - pip

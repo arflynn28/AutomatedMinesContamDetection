@@ -1,0 +1,8 @@
+data/
+outputs/
+logs/
+*.parquet
+*.gpkg
+*.env
+__pycache__/
+*.egg-info/
