@@ -141,3 +141,14 @@ def test_describe_label():
            "near_water": True, "flow_gpm": 12.5}
     assert describe(row) == "Foo | Entry Point | within 250 m of mine water | 12.5 gpm"
     assert describe({}) == "-"
+
+
+def test_empty_baselines_are_numeric():
+    """With no qualifying history the baseline table must still carry numeric dtypes,
+    because pandas 2.x refuses .round() on object columns downstream."""
+    obs, _ = aml_site()
+    base = seasonal_baselines(obs, empty_hist())
+    assert base.empty
+    assert list(base.columns) == ["site_id", "date", "ndvi_base", "n_base"]
+    assert base["ndvi_base"].dtype == "float64"
+    assert base["n_base"].dtype == "int64"

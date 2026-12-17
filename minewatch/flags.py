@@ -14,7 +14,10 @@ def seasonal_baselines(obs, hist):
     """
     h = hist.loc[hist["n_valid"] >= config.MIN_VALID_PX, ["site_id", "date", "ndvi_mean"]]
     if h.empty or obs.empty:
-        return pd.DataFrame(columns=["site_id", "date", "ndvi_base", "n_base"])
+        # Typed empty frame: object columns break .round() downstream on pandas 2.x.
+        return pd.DataFrame({"site_id": pd.Series(dtype=object), "date": pd.Series(dtype=object),
+                             "ndvi_base": pd.Series(dtype="float64"),
+                             "n_base": pd.Series(dtype="int64")})
     h = h.rename(columns={"date": "hdate", "ndvi_mean": "hndvi"})
     m = obs[["site_id", "date"]].merge(h, on="site_id", how="inner")
     t = pd.to_datetime(m["date"])
