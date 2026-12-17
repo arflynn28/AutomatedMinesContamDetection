@@ -7,9 +7,11 @@ Minewatch monitors the environmental impact of Pennsylvania coal mines using fre
 ## Installation on the server
 
 1. Clone the repository to `~/minewatch/repo`.
-2. Create the environment with micromamba from the repository directory: `micromamba create -n geo -f environment.yml`
-3. Activate the environment: `micromamba activate geo`
-4. Install the package in editable mode from the repository directory: `pip install -e .`
+2. Change to the repository directory: `cd ~/minewatch/repo`
+3. Check out the `foundation` branch until it is merged: `git checkout foundation`
+4. Create the environment with micromamba from `environment.yml`: `micromamba create -n geo -f environment.yml`
+5. Activate the environment: `micromamba activate geo`
+6. Install the package in editable mode: `pip install -e .`
 
 ## Commands
 
@@ -54,10 +56,10 @@ Processes new Sentinel-2 scenes for the registered sites, writes the flags, a re
 The `deploy` directory holds a systemd service, a timer and an example environment file.
 
 1. Copy `deploy/minewatch-s2.service` and `deploy/minewatch-s2.timer` to `/etc/systemd/system/`.
-2. Copy `deploy/minewatch.env.example` to `/etc/minewatch.env`, replace both placeholder values (`HC_PING_URL` and `NTFY_TOPIC`) and set the permissions with `chmod 600 /etc/minewatch.env`. If a variable is unset, the matching notification is skipped.
+2. Copy `deploy/minewatch.env.example` to `/etc/minewatch.env`, fill in the values of `HC_PING_URL` and `NTFY_TOPIC` and set the permissions with `chmod 600 /etc/minewatch.env`. The example file ships both values empty, and an empty value means the matching notification is skipped.
 3. Run `systemctl daemon-reload`.
 4. Check the unit files with `systemd-analyze verify /etc/systemd/system/minewatch-s2.service /etc/systemd/system/minewatch-s2.timer`.
-5. The timer stays disabled until a manual run of the service has been validated. After validation, enable it with `systemctl enable --now minewatch-s2.timer`.
+5. The timer stays disabled until the validation set (project 2) is complete and a manual run of the service has been validated. After that, enable it with `systemctl enable --now minewatch-s2.timer`.
 6. The service appends its output to `~/minewatch/logs/s2.log`. The timer starts the service daily at 03:00 America/New_York.
 
 ## Project documents

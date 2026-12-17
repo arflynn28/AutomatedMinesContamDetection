@@ -71,7 +71,3 @@ def finalize(df):
     keep = ["site_id", "date", "n_scene", "n_valid", "valid_frac", "ndvi_mean", "bsi_mean",
             "ndwi_mean", "iron_ratio_mean", "iron_px_frac", "water_px_frac"]
     return g[keep]
-
-
-# ---------------------------------------------------------------------------
-# Geometry helpers

@@ -63,7 +63,7 @@ def test_fail_ping(monkeypatch, tmp_path):
             raise ValueError("boom")
     assert len(posts) == 1
     assert posts[0][0] == "https://hc.example/ping/abc/fail"
-    assert "ValueError" in posts[0][1]
+    assert "ValueError" in posts[0][1].decode("utf-8")
 
 
 def test_no_ping_without_url(monkeypatch, tmp_path):
@@ -121,7 +121,7 @@ def test_fail_body_includes_log_tail(monkeypatch, tmp_path):
     with pytest.raises(ValueError):
         with runlog.Run("demo", {}, tmp_path, tmp_path, log_path=log):
             raise ValueError("boom")
-    body = posts[0]
+    body = posts[0].decode("utf-8")
     assert "ValueError" in body and "line79" in body and "line30" in body
     assert "line29" not in body
 
@@ -136,7 +136,7 @@ def test_fail_body_without_log(monkeypatch, tmp_path, which):
     with pytest.raises(ValueError):
         with runlog.Run("demo", {}, tmp_path, tmp_path, log_path=log):
             raise ValueError("boom")
-    assert "ValueError" in posts[0]
+    assert "ValueError" in posts[0].decode("utf-8")
 
 
 def test_manifest_write_error_does_not_escape(monkeypatch, tmp_path, capsys):
@@ -166,3 +166,40 @@ def test_original_exception_survives_manifest_error(monkeypatch, tmp_path):
         with runlog.Run("demo", {}, tmp_path, tmp_path):
             raise ValueError("boom")
     assert posts == ["https://hc.example/ping/abc/fail"]
+
+
+def test_http_error_status_warns_without_url(monkeypatch, tmp_path, capsys):
+    class Resp:
+        status_code = 404
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/secret-uuid")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: Resp())
+    with runlog.Run("demo", {}, tmp_path, tmp_path):
+        pass
+    out = capsys.readouterr().out
+    assert "warning" in out.lower() and "404" in out
+    assert "secret-uuid" not in out
+    _, data = _manifest(tmp_path)
+    assert data["status"] == "ok"
+
+
+def test_non_request_exception_is_swallowed(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise RuntimeError("odd")
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", boom)
+    with runlog.Run("demo", {}, tmp_path, tmp_path):
+        pass
+    _, data = _manifest(tmp_path)
+    assert data["status"] == "ok"
+
+
+def test_fail_body_is_utf8_bytes(monkeypatch, tmp_path):
+    posts = []
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: None)
+    monkeypatch.setattr(runlog.requests, "post", lambda url, **kw: posts.append(kw["data"]))
+    with pytest.raises(ValueError):
+        with runlog.Run("demo", {}, tmp_path, tmp_path):
+            raise ValueError("é→")
+    assert isinstance(posts[0], bytes)
+    assert "é→" in posts[0].decode("utf-8")

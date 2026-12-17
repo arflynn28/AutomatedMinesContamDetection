@@ -77,10 +77,13 @@ class Run:
         url = base.rstrip("/") + suffix
         try:
             if body is None:
-                requests.get(url, timeout=PING_TIMEOUT)
+                r = requests.get(url, timeout=PING_TIMEOUT)
             else:
-                requests.post(url, data=body, timeout=PING_TIMEOUT)
-        except requests.RequestException as exc:
+                r = requests.post(url, data=body, timeout=PING_TIMEOUT)
+            status = getattr(r, "status_code", None)
+            if isinstance(status, int) and status >= 400:
+                print(f"warning: healthchecks ping {suffix or '/'} returned HTTP {status}")
+        except Exception as exc:
             print(f"warning: healthchecks ping failed: {exc}")
 
     def _write_manifest(self, status):
@@ -136,5 +139,5 @@ class Run:
         if log:
             body += "\n--- log tail ---\n" + log
         self._safe_manifest("failed")
-        self._ping("/fail", body)
+        self._ping("/fail", body.encode("utf-8"))
         return False
