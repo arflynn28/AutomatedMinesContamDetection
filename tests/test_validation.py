@@ -39,6 +39,11 @@ def test_split_is_deterministic():
             == [validation.block_and_group(x, y) for x, y in pts])
 
 
+def test_split_golden_value():
+    # Computed once from the current code; a change here reshuffles every group.
+    assert validation.block_and_group(1_234_567.0, 2_345_678.0) == ("123_234", "train")
+
+
 def test_block_id_uses_floor_division():
     block, _ = validation.block_and_group(-5.0, 15_000.0)
     assert block == "-1_1"
@@ -756,6 +761,18 @@ def test_header_created_when_absent(tmp_path):
     validation.append_labels(tmp_path, rows)
     assert len(path.read_text().splitlines()) == 3
     assert len(validation.read_labels(tmp_path)) == 2
+
+
+def test_append_to_file_without_final_newline(tmp_path):
+    path = tmp_path / "data" / "labels" / "labels.csv"
+    path.parent.mkdir(parents=True)
+    first = _lab([("a", "iron_water", "positive")])
+    first.to_csv(path, index=False)
+    path.write_text(path.read_text().rstrip("\n"))
+    validation.append_labels(tmp_path, _lab([("b", "iron_water", "negative")]))
+    got = validation.read_labels(tmp_path)
+    assert list(got["site_id"]) == ["a", "b"] and list(got["label"]) == ["positive", "negative"]
+    assert path.read_text().endswith("\n")
 
 
 def test_adjudicated_source():

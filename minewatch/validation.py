@@ -696,7 +696,8 @@ def batch_to_rows(gpkg_df, record, today):
 def append_labels(root, rows):
     """Append rows to data/labels/labels.csv, creating it with a header when absent.
 
-    A file whose header differs from LABEL_COLUMNS (legacy) is rewritten whole.
+    A file whose header differs from LABEL_COLUMNS (legacy) is rewritten whole. A file
+    that does not end with a newline gets one before the new rows.
     """
     label_dir = Path(root) / "data" / "labels"
     label_dir.mkdir(parents=True, exist_ok=True)
@@ -708,6 +709,14 @@ def append_labels(root, rows):
     with open(path, newline="") as fh:
         header = fh.readline().strip().split(",")
     if header == list(LABEL_COLUMNS):
+        ends_open = False
+        with open(path, "rb") as fh:
+            if fh.seek(0, 2) > 0:
+                fh.seek(-1, 2)
+                ends_open = fh.read(1) not in (b"\n", b"\r")
+        if ends_open:                      # a hand edit dropped the final newline
+            with open(path, "a", newline="") as fh:
+                fh.write("\n")
         rows.to_csv(path, mode="a", header=False, index=False)
     else:
         merged = pd.concat([read_labels(root), rows.astype(object)], ignore_index=True)
