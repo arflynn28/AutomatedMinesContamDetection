@@ -61,11 +61,12 @@ class Run:
     The caller fills `summary` inside the block. A ping failure never affects the run.
     """
 
-    def __init__(self, script, args, root, repo_dir):
+    def __init__(self, script, args, root, repo_dir, log_path=None):
         self.script = script
         self.args = args
         self.root = Path(root)
         self.repo_dir = Path(repo_dir)
+        self.log_path = Path(log_path) if log_path else None
         self.summary = {}
         self._start = None
 
@@ -109,15 +110,31 @@ class Run:
         self._ping("/start")
         return self
 
+    def _safe_manifest(self, status):
+        try:
+            self._write_manifest(status)
+        except Exception as exc:
+            print(f"warning: could not write run manifest: {exc}")
+
+    def _log_tail(self):
+        if self.log_path is None:
+            return ""
+        try:
+            lines = self.log_path.read_text(errors="replace").splitlines()
+        except OSError:
+            return ""
+        return "\n".join(lines[-FAIL_BODY_LINES:])
+
     def __exit__(self, exc_type, exc, tb):
         if exc_type is None:
-            self._write_manifest("ok")
+            self._safe_manifest("ok")
             self._ping()
             return False
         text = "".join(traceback.format_exception(exc_type, exc, tb))
         body = "\n".join(text.splitlines()[-FAIL_BODY_LINES:])
-        try:
-            self._write_manifest("failed")
-        finally:
-            self._ping("/fail", body)
+        log = self._log_tail()
+        if log:
+            body += "\n--- log tail ---\n" + log
+        self._safe_manifest("failed")
+        self._ping("/fail", body)
         return False

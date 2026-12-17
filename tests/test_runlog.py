@@ -109,3 +109,60 @@ def test_manifest_with_git_missing(monkeypatch, tmp_path):
     _, data = _manifest(tmp_path)
     assert data["git_commit"] == "unknown"
     assert data["git_dirty"] is None
+
+
+def test_fail_body_includes_log_tail(monkeypatch, tmp_path):
+    posts = []
+    log = tmp_path / "run.log"
+    log.write_text("\n".join(f"line{i}" for i in range(80)))
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: None)
+    monkeypatch.setattr(runlog.requests, "post", lambda url, **kw: posts.append(kw["data"]))
+    with pytest.raises(ValueError):
+        with runlog.Run("demo", {}, tmp_path, tmp_path, log_path=log):
+            raise ValueError("boom")
+    body = posts[0]
+    assert "ValueError" in body and "line79" in body and "line30" in body
+    assert "line29" not in body
+
+
+@pytest.mark.parametrize("which", ["none", "missing"])
+def test_fail_body_without_log(monkeypatch, tmp_path, which):
+    posts = []
+    log = None if which == "none" else tmp_path / "absent.log"
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: None)
+    monkeypatch.setattr(runlog.requests, "post", lambda url, **kw: posts.append(kw["data"]))
+    with pytest.raises(ValueError):
+        with runlog.Run("demo", {}, tmp_path, tmp_path, log_path=log):
+            raise ValueError("boom")
+    assert "ValueError" in posts[0]
+
+
+def test_manifest_write_error_does_not_escape(monkeypatch, tmp_path, capsys):
+    calls = []
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: calls.append(url))
+
+    def bad(self, status):
+        raise OSError("disk full")
+    monkeypatch.setattr(runlog.Run, "_write_manifest", bad)
+    with runlog.Run("demo", {}, tmp_path, tmp_path):
+        pass
+    assert calls[-1] == "https://hc.example/ping/abc"
+    assert "warning" in capsys.readouterr().out.lower()
+
+
+def test_original_exception_survives_manifest_error(monkeypatch, tmp_path):
+    posts = []
+    monkeypatch.setenv("HC_PING_URL", "https://hc.example/ping/abc")
+    monkeypatch.setattr(runlog.requests, "get", lambda url, **kw: None)
+    monkeypatch.setattr(runlog.requests, "post", lambda url, **kw: posts.append(url))
+
+    def bad(self, status):
+        raise OSError("disk full")
+    monkeypatch.setattr(runlog.Run, "_write_manifest", bad)
+    with pytest.raises(ValueError):
+        with runlog.Run("demo", {}, tmp_path, tmp_path):
+            raise ValueError("boom")
+    assert posts == ["https://hc.example/ping/abc/fail"]
