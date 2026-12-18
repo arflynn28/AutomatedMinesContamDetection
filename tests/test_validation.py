@@ -1378,7 +1378,7 @@ def test_score_labels_script_round_trip(tmp_path, capsys):
     assert "No Sentinel-2 observations found" in capsys.readouterr().out
     obs = tmp_path / "outputs" / "s2" / "obs"
     obs.mkdir(parents=True)
-    h = _hist(400, ("s1", "s2")).assign(source="aml", ndvi_mean=0.5, valid_frac=1.0,
+    h = _hist(400, ("s1", "s2")).assign(ndvi_mean=0.5, valid_frac=1.0,
                                         iron_ratio_mean=1.0, iron_px_frac=0.0)
     h.to_parquet(obs / "s2_obs_2022.parquet")
     assert sl.main(["--root", str(tmp_path)]) == 0
