@@ -38,6 +38,46 @@ Processes new Sentinel-2 scenes for the registered sites, writes the flags, a re
 7. `--force`: reprocess days that are already done.
 8. `--report-only`: write the report without processing scenes.
 
+## Labelling
+
+Labels come from aerial imagery checked in QGIS, the design is in `docs/superpowers/specs/2026-12-17-validation-set-design.md`, and labels and batches stay under `data/labels/` in the data root and are never committed.
+
+### scripts/label_batch.py
+
+Draws one blind labelling batch and writes `batch_<NNN>.gpkg` for QGIS and `batch_<NNN>.json` with the strata, groups, periods and seed, which stays on the server. Pairs drawn into an earlier batch are not drawn again, even before that batch is imported. Initials are read without case, so `af` and `AF` are the same labeller. Options:
+
+1. `--root`: data root. The default is set by `MINEWATCH_ROOT`, and when that is absent, `~/minewatch`.
+2. `--size`: number of site and flag type pairs in the batch. The default is 30.
+3. `--seed`: random seed. The default is the current time.
+4. `--labeller`: initials of the labeller. Repeat pairs are drawn from this labeller's earlier labels, and repeats need this option: without it no repeats are drawn.
+5. `--review-for`: initials of a labeller. Pairs labelled by others and not yet labelled by these initials are drawn.
+6. `--adjudicate`: draws pairs whose labels conflict, with a positive label against a negative one.
+7. `--resnapshot`: rebuilds `data/labels/strata.json` and starts a new sample.
+
+### scripts/label_import.py
+
+Imports a returned batch GeoPackage into `labels.csv`. It lists every problem and writes nothing when any exists, and it skips empty values, so a partly labelled batch can be imported and the rest imported later. Options:
+
+1. `path`: path to the returned batch GeoPackage. The batch record `batch_<NNN>.json` must sit beside it.
+2. `--root`: data root. The default is set by `MINEWATCH_ROOT`, and when that is absent, `~/minewatch`.
+
+### scripts/score_labels.py
+
+Scores the Sentinel-2 flags against the labels and writes a score file and a text report to `outputs/validation/`. Options:
+
+1. `--root`: data root. The default is set by `MINEWATCH_ROOT`, and when that is absent, `~/minewatch`.
+2. `--test`: also scores the held-out test group. Every run with this option is logged in `data/labels/test_log.csv`.
+3. `--seed`: bootstrap seed. The default is 0.
+
+### Batch round trip
+
+1. On the server, draw a batch with `python scripts/label_batch.py`.
+2. In PowerShell on the Windows laptop, copy the batch to the laptop with `scp <user>@<server>:~/minewatch/data/labels/batches/batch_001.gpkg .`, replacing `<user>` and `<server>` with the login and host of the server.
+3. Label the batch in QGIS and save the edits to the label columns only. Before copying the file back, remove the layer from the project or close QGIS: until then QGIS keeps the edits in a `-wal` file beside the GeoPackage, and a copy of the `.gpkg` alone can miss them.
+4. In PowerShell, copy the returned file back to the server with `scp .\batch_001.gpkg <user>@<server>:~/minewatch/data/labels/batches/batch_001.gpkg`.
+5. On the server, import the returned batch with `python scripts/label_import.py ~/minewatch/data/labels/batches/batch_001.gpkg`.
+6. On the server, score the labels with `python scripts/score_labels.py`.
+
 ## Running tests
 
 1. Run `python -m pytest` from the repository directory.

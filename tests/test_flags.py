@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from minewatch.flags import build_flags, describe, seasonal_baselines
+from minewatch.flags import build_flags, describe, iron_category, seasonal_baselines
 
 DAY = "2026-07-01"
 FLAG_COLUMNS = ["site_id", "name", "site_type", "feature_type", "problem", "flow_gpm",
@@ -152,3 +152,26 @@ def test_empty_baselines_are_numeric():
     assert list(base.columns) == ["site_id", "date", "ndvi_base", "n_base"]
     assert base["ndvi_base"].dtype == "float64"
     assert base["n_base"].dtype == "int64"
+
+
+def test_iron_category_matches_build_flags():
+    cases = [("water_type", "Impacted Water Source", 0, False, "iron_water"),
+             ("flow", "Structure", 40, False, "iron_water"),
+             ("surface", "Refuse Pile", 0, False, "iron_bare_surface"),
+             ("near", "Structure", 0, True, "iron_water"),
+             ("surface_near", "Spoil Area", 0, True, "iron_bare_surface"),
+             ("other", "Structure", 0, False, "iron_other")]
+    ref_obs, ref_meta = reference_sites()
+    parts_obs, parts_meta = [ref_obs], [ref_meta]
+    for sid, ftype, flow, near, _ in cases:
+        o, m = aml_site(sid, feature_type=ftype, flow_gpm=flow, near_water=near)
+        parts_obs.append(o)
+        parts_meta.append(m)
+    meta = pd.concat(parts_meta, ignore_index=True)
+    flags = build_flags(pd.concat(parts_obs, ignore_index=True), empty_hist(), meta)
+    got = dict(zip(flags["site_id"], flags["flag"]))
+    aml = meta[meta["site_id"].isin([c[0] for c in cases])].reset_index(drop=True)
+    cat = iron_category(aml["feature_type"], aml["flow_gpm"], aml["near_water"])
+    assert list(cat.index) == list(aml.index)
+    assert dict(zip(aml["site_id"], cat)) == got
+    assert got == {c[0]: c[4] for c in cases}

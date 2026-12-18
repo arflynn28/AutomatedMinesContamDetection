@@ -116,6 +116,18 @@ def load_history(obs_dir):
     return pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
 
 
+def site_metadata(sites):
+    """Site attributes used by the flag logic, plus near_water and rounded lon/lat."""
+    meta_cols = [c for c in ["site_id", "source", "name", "site_type", "status",
+                             "feature_type", "problem", "flow_gpm"] if c in sites.columns]
+    sites_meta = pd.DataFrame(sites[meta_cols])
+    sites_meta["near_water"] = near_water_flags(sites).values
+    rp = sites.geometry.representative_point()
+    sites_meta["lon"] = rp.x.round(6).values
+    sites_meta["lat"] = rp.y.round(6).values
+    return sites_meta
+
+
 def _flags_for(new_obs, hist, sites_meta):
     """build_flags, but an empty history yields an empty flags frame without touching it."""
     if hist.empty:
@@ -144,13 +156,7 @@ def run(args):
     if args.types:
         sites = sites[sites["site_type"].isin(args.types)]
     sites = sites.cx[args.bbox[0]:args.bbox[2], args.bbox[1]:args.bbox[3]].reset_index(drop=True)
-    meta_cols = [c for c in ["site_id", "source", "name", "site_type", "status",
-                             "feature_type", "problem", "flow_gpm"] if c in sites.columns]
-    sites_meta = pd.DataFrame(sites[meta_cols])
-    sites_meta["near_water"] = near_water_flags(sites).values
-    rp = sites.geometry.representative_point()
-    sites_meta["lon"] = rp.x.round(6).values
-    sites_meta["lat"] = rp.y.round(6).values
+    sites_meta = site_metadata(sites)
     print(f"Sites in area: {len(sites)}")
 
     done = set(json.loads(state_path.read_text())) if state_path.exists() else set()
